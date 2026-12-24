@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skopos</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22 role=%22img%22 aria-label=%22Skopos%22%3E %3Crect width=%2264%22 height=%2264%22 rx=%2212%22 fill=%22%230a1a26%22/%3E %3Cpath d=%22M4 32C15 16 24 11 32 11s17 5 28 21C49 48 40 53 32 53S15 48 4 32z%22 fill=%22none%22 stroke=%22%23dcebf2%22 stroke-width=%224%22 stroke-linejoin=%22round%22/%3E %3Ccircle cx=%2232%22 cy=%2232%22 r=%2214.5%22 fill=%22%2379d6ee%22/%3E %3Cpath d=%22M32 20.5 40 42l-8-4.5L24 42z%22 fill=%22%230a1a26%22/%3E %3C/svg%3E">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/saira-semi-condensed@5.3.1/latin-400.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/saira-semi-condensed@5.3.1/latin-600.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/saira-semi-condensed@5.3.1/latin-ext-400.css">
+<style>
+  /* A ship's bridge at night: dark enough to keep your eyes, bright only where it matters */
+  :root { --deep: #050e16; --panel: #0a1a26; --raise: #12293a; --line: #21404f; --text: #dcebf2; --soft: #8fabba;
+          --ice: #79d6ee; --alert: #ffc94d; --sanction: #ff6b9d; color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: var(--deep); }
+  body { color: var(--text); font: 15.5px/1.45 "Saira Semi Condensed", system-ui, sans-serif; }
+  button, input, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; background: none; border: 0; padding: 0; text-align: left; }
+  a { color: var(--ice); }
+  :focus-visible { outline: 2px solid var(--ice); outline-offset: 2px; }
+
+  #map { position: absolute; inset: 0; background: var(--deep); font: inherit; }
+  #map .maplibregl-canvas { outline-offset: -3px; }
+  #side { position: absolute; z-index: 5; top: 14px; bottom: 14px; left: 14px; width: 380px; display: flex; flex-direction: column;
+          background: rgba(10, 26, 38, .95); border: 1px solid var(--line); border-radius: 3px; }
+  header { padding: 16px 20px 12px; }
+  h1 { display: flex; align-items: center; gap: 11px; font-size: 27px; line-height: 1.1; font-weight: 600; margin: 0 0 6px; }
+  h1 svg { width: 44px; height: 34px; }
+  #status { color: var(--soft); }
+  #status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #54d69a; }
+  #status.bad { color: var(--alert); } #status.bad::before { background: var(--alert); }
+  #search { width: 100%; margin-top: 12px; padding: 7px 11px; background: var(--deep); border: 1px solid #4a6b7c; border-radius: 3px; }
+  ::placeholder { color: var(--soft); opacity: 1; }
+  nav { display: flex; gap: 20px; padding: 0 20px; border-bottom: 1px solid var(--line); }
+  nav button { padding: 7px 0; color: var(--soft); border-bottom: 2px solid transparent; }
+  nav button[aria-selected=true] { color: var(--text); font-weight: 600; border-color: var(--ice); }
+  #content { flex: 1; overflow: auto; padding: 14px 20px 24px; scrollbar-color: var(--line) transparent; }
+  #content:focus { outline: none; }
+  #content h2 { font-size: 18px; font-weight: 600; margin: 22px 0 4px; } #content h2:first-child { margin-top: 0; }
+  #content h3 { font-size: 15.5px; font-weight: 600; margin: 16px 0 3px; }
+  #content p { margin: 4px 0 10px; } .soft { color: var(--soft); }
+  #content ul { margin: 2px 0 10px; padding-left: 18px; } #content li { margin-bottom: 5px; }
+  .row { display: block; width: calc(100% + 40px); margin: 0 -20px; padding: 9px 20px; border-top: 1px solid var(--line); }
+  .row:hover { background: var(--raise); } .row .soft { display: block; }
+  .ship-name { font-weight: 600; }
+  .ship-name.listed::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: 8px; border: 2px solid var(--sanction); border-radius: 50%; }
+  .level { font-weight: 600; color: var(--alert); } .level.Low { color: var(--soft); }
+  .level.High { color: var(--deep); background: var(--alert); padding: 0 7px; border-radius: 2px; }
+  summary { cursor: pointer; font-weight: 600; } #content summary { padding: 9px 0; }
+  .link { color: var(--ice); font-weight: 600; }
+  .back { margin-bottom: 10px; }
+  .notice { border-left: 3px solid var(--sanction); padding: 1px 0 1px 12px; margin: 12px 0; } .notice p { margin: 0 0 3px; }
+
+  /* Vessel profile */
+  #content h2.big { font-size: 29px; line-height: 1.1; margin: 0; overflow-wrap: anywhere; }
+  .plan { margin: 14px -20px 0; padding: 18px 20px 8px; background: var(--deep); border-block: 1px solid var(--line); }
+  .plan svg { display: block; width: 100%; overflow: visible; } .plan p { margin: 10px 0 0 !important; font-size: 14px; }
+  .motion { display: flex; align-items: center; gap: 18px; padding: 14px 0 4px; }
+  .motion svg { width: 92px; height: 92px; flex: none; }
+  .motion strong { display: block; font-size: 25px; line-height: 1.1; font-weight: 600; }
+  .chart svg { display: block; width: 100%; height: 62px; } .ends { display: flex; justify-content: space-between; font-size: 13.5px; color: var(--soft); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 18px; margin: 12px 0; }
+  dt { color: var(--soft); } dd { margin: 0; overflow-wrap: anywhere; }
+  #content ol { list-style: none; margin: 6px 0 0 4px; padding: 0 0 0 16px; border-left: 1px solid #3a6073; }
+  #content ol li { position: relative; margin-bottom: 11px; }
+  #content ol li::before { content: ""; position: absolute; left: -20.5px; top: 7px; width: 8px; height: 8px; border-radius: 50%; background: #3f8fa8; }
+  #content ol li.flag::before { background: var(--alert); }
+  ol .soft { display: block; font-size: 14px; }
+  textarea { display: block; width: 100%; min-height: 76px; margin: 6px 0; padding: 8px 10px; resize: vertical; background: var(--deep); border: 1px solid #4a6b7c; border-radius: 3px; }
+  .button { padding: 5px 14px; border: 1px solid var(--ice); border-radius: 3px; color: var(--ice); font-weight: 600; }
+  .button:hover { background: var(--raise); }
+  .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+
+  /* Fleet breakdown */
+  .bar { display: grid; grid-template-columns: 1fr auto; gap: 0 10px; width: 100%; padding: 4px 0; position: relative; }
+  .bar span { position: relative; } .bar i { grid-column: 1 / 3; height: 4px; background: #3f8fa8; } .bar:hover i { background: var(--ice); }
+  .bar[aria-pressed=true] { font-weight: 600; color: var(--ice); } .bar[aria-pressed=true] i { background: var(--ice); }
+
+  .box { position: absolute; z-index: 5; background: rgba(10, 26, 38, .95); border: 1px solid var(--line); border-radius: 3px; }
+  #filters { top: 14px; right: 14px; padding: 9px 14px; }
+  #filters label { display: flex; align-items: center; gap: 8px; padding: 2px 0; cursor: pointer; } #filters label:first-child { margin-top: 6px; }
+  #filters input { accent-color: var(--ice); width: 15px; height: 15px; margin: 0; } #filters svg { width: 15px; height: 15px; }
+  #filters .only { margin-top: 5px; padding-top: 7px; border-top: 1px solid var(--line); }
+  #tools { bottom: 38px; left: 408px; right: 14px; margin: auto; width: fit-content; max-width: calc(100% - 436px);
+           padding: 6px 16px; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: center; }
+  #tools button { color: var(--ice); font-weight: 600; padding: 4px 0; white-space: nowrap; }
+  #player { display: flex; gap: 14px; align-items: center; min-width: 0; }
+  #slider { width: min(300px, 22vw); accent-color: var(--ice); } #clock { min-width: 100px; font-variant-numeric: tabular-nums; }
+  #chip { top: 14px; left: 408px; padding: 6px 14px; }
+  .reticle { width: 58px; height: 58px; pointer-events: none; }
+  .reticle::before { content: ""; position: absolute; inset: 0; border: 2px solid var(--ice); border-radius: 50%;
+                     clip-path: polygon(0 0, 30% 0, 30% 100%, 70% 100%, 70% 0, 100% 0, 100% 100%, 0 100%); animation: lock .5s ease-out; }
+  .reticle.alert::before { border-color: var(--alert); }
+  @keyframes lock { from { transform: scale(2.4) rotate(90deg); opacity: 0; } }
+  .maplibregl-popup-content { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 3px; padding: 4px 10px; font: inherit; }
+  .maplibregl-popup-tip { display: none; }
+  .maplibregl-ctrl-attrib { background: rgba(5, 14, 22, .8) !important; color: var(--soft); font-size: 12px; } .maplibregl-ctrl-attrib a { color: var(--soft) !important; }
+  @media (max-width: 820px) {
+    #side { top: 46%; bottom: 0; left: 0; right: 0; width: auto; } h1 { display: none; }
+    #map { bottom: 54%; } #tools { left: 8px; right: 8px; bottom: calc(54% + 34px); max-width: none; padding: 3px 12px; }
+    #filters { top: 8px; right: 8px; } #chip { top: 8px; left: 8px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .reticle::before { animation: none; } }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<section id="side" aria-label="Alerts and ships">
+  <header>
+    <h1><svg viewBox="2 9 60 46" aria-hidden="true">
+      <path d="M4 32C15 16 24 11 32 11s17 5 28 21C49 48 40 53 32 53S15 48 4 32z" fill="none" stroke="#dcebf2" stroke-width="4" stroke-linejoin="round"/>
+      <circle cx="32" cy="32" r="14.5" fill="#79d6ee"/>
+      <path d="M32 20.5 40 42l-8-4.5L24 42z" fill="#0a1a26"/>
+    </svg>Skopos</h1>
+    <div id="status" role="status">Connecting</div>
+    <input id="search" type="search" placeholder="Find a ship by name or number" aria-label="Find a ship by name or number">
+  </header>
+  <nav role="tablist">
+    <button role="tab" data-tab="alerts" aria-selected="true">Alerts</button>
+    <button role="tab" data-tab="sanctioned" aria-selected="false">Sanctioned</button>
+    <button role="tab" data-tab="fleet" aria-selected="false">Fleet</button>
+    <button role="tab" data-tab="guide" aria-selected="false">Guide</button>
+  </nav>
+  <div id="content" tabindex="-1"></div>
+</section>
+<button id="chip" class="box" hidden></button>
+<details id="filters" class="box" open><summary>Show on map</summary><div id="filter-list"></div></details>
+<div id="tools" class="box">
+  <button id="globe">Globe view</button>
+  <button id="replay">Replay 24 hours</button>
+  <span id="player" hidden><button id="play">Pause</button>
+    <input id="slider" type="range" step="300" aria-label="Replay time"><output id="clock"></output></span>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = {Tanker: '#ff9c54', Cargo: '#5cd39b', Passenger: '#74a9ff', Other: '#9fb4c0'};
+const ICE = '#79d6ee', ALERT = '#ffc94d', SANCTION = '#ff6b9d';
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const narrow = () => innerWidth <= 820;
+
+/* Small helpers */
+function make(tag, props = {}, ...children) {
+  const el = Object.assign(document.createElement(tag), props);
+  el.append(...children.filter(c => c !== null && c !== undefined));
+  return el;
+}
+function svg(tag, attributes = {}, ...children) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+  el.append(...children);
+  return el;
+}
+const para = (text, className = '') => make('p', {textContent: text, className});
+const shipName = (name, listed) => make('span', {className: 'ship-name' + (listed ? ' listed' : ''), textContent: name});
+const list = items => make('ul', {}, ...items.map(t => make('li', {textContent: t})));
+function button(text, className, action) {
+  const b = make('button', {textContent: text, className});
+  b.onclick = action;
+  return b;
+}
+function ago(seconds) {
+  if (seconds < 60) return seconds === 1 ? '1 second ago' : `${seconds} seconds ago`;
+  const m = Math.round(seconds / 60);
+  if (m < 60) return m === 1 ? '1 minute ago' : `${m} minutes ago`;
+  return `${Math.floor(m / 60)}h ${m % 60}m ago`;
+}
+const when = t => new Date(t * 1000).toLocaleString('en-GB',
+  {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
+async function get(path) {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(path);
+  return response.json();
+}
+
+/* The globe. Land and sea come from OpenFreeMap; everything else is drawn here */
+const HOME = {center: [25.4, 59.75], zoom: 6.7, pitch: 30, bearing: 0};
+const SPACE = {center: [18, 38], zoom: 1.6, pitch: 0, bearing: 0};
+const name = ['coalesce', ['get', 'name_en'], ['get', 'name:latin'], ['get', 'name']];
+const words = (size, color) => ({layout: {'text-field': name, 'text-font': ['Noto Sans Regular'], 'text-size': size, 'text-max-width': 8},
+  paint: {'text-color': color, 'text-halo-color': '#07131d', 'text-halo-width': 1.4}});
+const land = {source: 'world', type: 'fill'};
+const map = new maplibregl.Map({container: 'map', ...(calm ? HOME : {...SPACE, center: [-40, 30]}), maxPitch: 75, attributionControl: false,
+  style: {version: 8, projection: {type: 'globe'}, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+    sky: {'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 4, 1, 7, 0]},
+    sources: {world: {type: 'vector', url: 'https://tiles.openfreemap.org/planet'}},
+    layers: [
+      {id: 'land', type: 'background', paint: {'background-color': '#16303f'}},
+      {...land, id: 'wood', 'source-layer': 'landcover', filter: ['==', ['get', 'class'], 'wood'], paint: {'fill-color': '#1a3846', 'fill-opacity': .6}},
+      {...land, id: 'ice', 'source-layer': 'landcover', filter: ['==', ['get', 'class'], 'ice'], paint: {'fill-color': '#33596b'}},
+      {...land, id: 'sea', 'source-layer': 'water', paint: {'fill-color': '#081722'}},
+      {id: 'coast', type: 'line', source: 'world', 'source-layer': 'water', paint: {'line-color': '#3c7389', 'line-width': ['interpolate', ['linear'], ['zoom'], 0, .4, 8, 1]}},
+      {id: 'roads', type: 'line', source: 'world', 'source-layer': 'transportation', minzoom: 8, filter: ['in', ['get', 'class'], ['literal', ['motorway', 'trunk', 'primary']]],
+        paint: {'line-color': '#28495a', 'line-width': 1}},
+      {id: 'piers', type: 'line', source: 'world', 'source-layer': 'transportation', minzoom: 12, filter: ['==', ['get', 'class'], 'pier'], paint: {'line-color': '#3c7389', 'line-width': 3}},
+      {id: 'buildings', type: 'fill-extrusion', source: 'world', 'source-layer': 'building', minzoom: 13.5,
+        paint: {'fill-extrusion-color': '#21414f', 'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6], 'fill-extrusion-opacity': .7}},
+      {id: 'borders', type: 'line', source: 'world', 'source-layer': 'boundary', filter: ['<=', ['get', 'admin_level'], 2],
+        paint: {'line-color': '#5b8194', 'line-width': 1, 'line-dasharray': [3, 3]}},
+      {id: 'sea-names', type: 'symbol', source: 'world', 'source-layer': 'water_name', ...words(13, '#4f8199')},
+      {id: 'countries', type: 'symbol', source: 'world', 'source-layer': 'place', maxzoom: 7, filter: ['==', ['get', 'class'], 'country'], ...words(13, '#90adbb')},
+      {id: 'towns', type: 'symbol', source: 'world', 'source-layer': 'place', minzoom: 5, filter: ['in', ['get', 'class'], ['literal', ['city', 'town']]], ...words(12.5, '#90adbb')},
+    ]}});
+map.addControl(new maplibregl.AttributionControl({compact: false, customAttribution:
+  'Ships: Fintraffic / digitraffic.fi, CC BY 4.0 | Sanctions: OpenSanctions, CC BY-NC 4.0'}));
+map.on('error', e => {
+  if (e.sourceId === 'world' && !mapProblem) { mapProblem = 'The map background didn\'t load. Ships still work. Check your internet connection and reload.'; render(); }
+});
+// Stars, seen around the globe when zoomed out
+{
+  const sky = make('canvas', {width: 900, height: 900}), c = sky.getContext('2d');
+  for (let i = 0; i < 260; i++) {
+    c.fillStyle = `rgba(200, 228, 240, ${(.15 + Math.random() * .6).toFixed(2)})`;
+    c.fillRect(Math.random() * 900, Math.random() * 900, Math.random() < .12 ? 2 : 1, 1);
+  }
+  $('map').style.backgroundImage = `url(${sky.toDataURL()})`;
+}
+const room = () => narrow() ? {left: 0, top: 0, right: 0, bottom: 0} : {left: 394, top: 0, right: 0, bottom: 0};
+const fly = (to, duration = 2200) => { spinning = false; showGlobeButton(); calm ? map.jumpTo({...to, padding: room()}) : map.flyTo({padding: room(), duration, essential: true, ...to}); };
+
+let spinning = false, away = !calm;           // away means we are looking at the whole globe
+function showGlobeButton() { $('globe').textContent = away ? 'Go to the Baltic' : 'Globe view'; }
+$('globe').onclick = () => {
+  away = !away;
+  if (away) {
+    fly(SPACE, 3000);
+    if (!calm) map.once('moveend', () => { if (away) { spinning = true; spin(); } });
+  } else fly(HOME, 3000);
+};
+function spin() {
+  if (!spinning) return;
+  const c = map.getCenter();
+  map.jumpTo({center: [c.lng - .06, c.lat]});
+  requestAnimationFrame(spin);
+}
+for (const type of ['mousedown', 'wheel', 'touchstart']) map.on(type, () => { spinning = false; });
+map.on('zoomend', () => { if (map.getZoom() > 4 && away && !map.isMoving()) { away = false; showGlobeButton(); } });
+
+const collection = features => ({type: 'FeatureCollection', features});
+const feature = (type, coordinates, properties = {}) => ({type: 'Feature', geometry: {type, coordinates}, properties});
+let ready = false;
+const setData = (source, features) => { if (ready) map.getSource(source).setData(collection(features)); };
+function arrow(color) {
+  const canvas = make('canvas', {width: 56, height: 56}), c = canvas.getContext('2d');
+  c.translate(28, 28);
+  c.beginPath(); c.moveTo(0, -21); c.lineTo(13, 17); c.lineTo(0, 9); c.lineTo(-13, 17); c.closePath();
+  c.shadowColor = color; c.shadowBlur = 9; c.fillStyle = color; c.fill();
+  c.shadowBlur = 0; c.lineWidth = 2; c.strokeStyle = '#07131d'; c.stroke();
+  return c.getImageData(0, 0, 56, 56);
+}
+map.on('load', () => {
+  for (const [kind, color] of Object.entries(COLORS)) map.addImage('arrow-' + kind, arrow(color), {pixelRatio: 2});
+  for (const id of ['trail', 'gaps', 'links', 'hulls', 'rings', 'ships'])
+    map.addSource(id, {type: 'geojson', data: collection([])});
+  const add = (id, type, source, extra) => map.addLayer({id, type, source, ...extra});
+  const zoomed = (...stops) => ['interpolate', ['linear'], ['zoom'], ...stops];
+  add('trail-glow', 'line', 'trail', {paint: {'line-color': ICE, 'line-width': 9, 'line-blur': 8, 'line-opacity': .45}});
+  add('trail-line', 'line', 'trail', {paint: {'line-color': ICE, 'line-width': 2}});
+  add('trail-gaps', 'line', 'gaps', {paint: {'line-color': ICE, 'line-width': 1.5, 'line-dasharray': [2, 3], 'line-opacity': .8}});
+  add('link-lines', 'line', 'links', {paint: {'line-color': SANCTION, 'line-width': 2, 'line-dasharray': [1, 1.5]}});
+  // Ships at their real size, from the length and width they report
+  add('hull', 'fill-extrusion', 'hulls', {minzoom: 11.5, paint: {'fill-extrusion-color': ['get', 'color'],
+    'fill-extrusion-base': ['get', 'base'], 'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-opacity': .92}});
+  add('halo', 'circle', 'ships', {filter: ['get', 'sanctioned'], paint: {'circle-radius': zoomed(2, 3, 6, 9, 11, 14), 'circle-color': SANCTION,
+    'circle-opacity': .16, 'circle-stroke-color': SANCTION, 'circle-stroke-width': 1.8}});
+  const shrink = zoomed(12.5, 1, 13.6, ['case', ['get', 'hull'], 0, 1]);
+  add('dots', 'circle', 'ships', {filter: ['!', ['get', 'moving']], paint: {'circle-radius': zoomed(2, 1.4, 6, 3.6, 11, 6), 'circle-color': ['get', 'color'],
+    'circle-stroke-color': '#07131d', 'circle-stroke-width': 1, 'circle-opacity': shrink, 'circle-stroke-opacity': shrink}});
+  add('arrows', 'symbol', 'ships', {filter: ['get', 'moving'], layout: {'icon-image': ['concat', 'arrow-', ['get', 'kind']], 'icon-rotate': ['get', 'course'],
+    'icon-rotation-alignment': 'map', 'icon-allow-overlap': true, 'icon-ignore-placement': true, 'icon-size': zoomed(2, .22, 6, .62, 11, .95)}, paint: {'icon-opacity': shrink}});
+  add('ring', 'circle', 'rings', {paint: {'circle-radius': ['case', ['get', 'low'], 11, 15], 'circle-opacity': 0, 'circle-stroke-color': ALERT,
+    'circle-stroke-width': ['case', ['get', 'low'], 1, 2.5]}});
+  add('ship-names', 'symbol', 'ships', {minzoom: 9.5, layout: {'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-offset': [0, 1.5], 'text-anchor': 'top', 'text-optional': true},
+    paint: {'text-color': '#dcebf2', 'text-halo-color': '#07131d', 'text-halo-width': 1.5}});
+  add('hit', 'circle', 'ships', {paint: {'circle-radius': 13, 'circle-opacity': 0}});
+  ready = true;
+  drawShips();
+  drawRings();
+  if (!calm) setTimeout(() => { if (away && !view.ship && !view.flag) { away = false; fly(HOME, 5200); } }, 900);
+});
+function under(point) {
+  if (!ready) return null;
+  const found = map.queryRenderedFeatures(point, {layers: ['hit', 'ring', 'hull']});
+  const ship = found.filter(f => f.layer.id === 'hit').sort((a, b) => {
+    const far = f => { const p = map.project(f.geometry.coordinates); return Math.hypot(p.x - point.x, p.y - point.y); };
+    return far(a) - far(b);
+  })[0] || found.find(f => f.layer.id === 'hull');
+  return ship || found[0] || null;
+}
+map.on('click', e => {
+  const f = under(e.point);
+  if (!f || replaying) return;
+  tip.remove();
+  f.layer.id === 'ring' ? openFlag(f.properties.key) : openShip(f.properties.id);
+});
+const tip = new maplibregl.Popup({closeButton: false, closeOnClick: false, offset: 14});
+map.on('mousemove', e => {
+  const f = under(e.point);
+  map.getCanvas().style.cursor = f ? 'pointer' : '';
+  if (!f) return tip.remove();
+  tip.setLngLat(f.layer.id === 'hull' ? e.lngLat : f.geometry.coordinates).setText(f.properties.tip).addTo(map);
+});
+map.on('mouseout', () => tip.remove());
+
+let ships = new Map(), flags = [], flagInfo = {}, replaying = false, mapProblem = '', watched = [];
+
+/* Filters */
+const shown = {Tanker: true, Cargo: true, Passenger: true, Other: true, only: false};
+let facet = null;                              // one choice from the Fleet tab, such as Flag: Russia
+const FACETS = {Flag: s => s.flag, 'Heading to': s => s.port || 'Unclear or not listed', Doing: s => s.nav, Type: s => s.type};
+const allowed = (kind, sanctioned) => shown[kind] && (!shown.only || sanctioned);
+const passes = s => allowed(s.kind, Boolean(s.listing && s.listing.sanctioned)) && (!facet || FACETS[facet.by](s) === facet.value);
+for (const kind of Object.keys(COLORS)) {
+  const box = make('input', {type: 'checkbox', checked: true});
+  box.onchange = () => { shown[kind] = box.checked; applyFilters(); };
+  $('filter-list').append(make('label', {}, box, svg('svg', {viewBox: '-9 -11 18 20', 'aria-hidden': true},
+    svg('path', {d: 'M0-9.5 5.6 7 0 3.5-5.6 7z', fill: COLORS[kind]})), kind === 'Other' ? 'Other and unknown' : kind));
+}
+const only = make('input', {type: 'checkbox'});
+only.onchange = () => { shown.only = only.checked; applyFilters(); };
+$('filter-list').append(make('label', {className: 'only'}, only, svg('svg', {viewBox: '0 0 16 16', 'aria-hidden': true},
+  svg('circle', {cx: 8, cy: 8, r: 6, fill: 'none', stroke: SANCTION, 'stroke-width': 2})), 'Sanctioned only'));
+if (narrow()) $('filters').open = false;
+function applyFilters() {
+  $('chip').hidden = !facet;
+  if (facet) $('chip').textContent = `${facet.by}: ${facet.value}. Clear`;
+  replaying ? drawReplay() : drawShips();
+  render();
+}
+$('chip').onclick = () => { facet = null; applyFilters(); };
+
+/* Drawing ships */
+function offset(s, right, forward, angle) {
+  const a = angle * Math.PI / 180, x = right * Math.cos(a) + forward * Math.sin(a), y = forward * Math.cos(a) - right * Math.sin(a);
+  return [s.lon + x / (111320 * Math.cos(s.lat * Math.PI / 180)), s.lat + y / 111320];
+}
+// The middle of the hull, since the position sensor is often at the stern
+function middle(s) {
+  const angle = s.heading ?? s.course;
+  if (!s.bow || s.length < 5 || angle === null || angle === undefined) return [s.lon, s.lat];
+  return offset(s, 0, s.bow - s.length / 2, angle);
+}
+function hull(s) {
+  const angle = s.heading ?? s.course;
+  if (s.length < 5 || s.beam < 2 || angle === null) return [];
+  const known = s.bow || s.port_side, bow = known ? s.bow : s.length / 2, left = known ? s.port_side : s.beam / 2;
+  const stern = bow - s.length, right = s.beam - left, L = s.length, B = s.beam;
+  const shape = points => [[...points, points[0]].map(([x, y]) => offset(s, x, y, angle))];
+  const about = {id: s.id, tip: s.name};
+  const parts = [feature('Polygon', shape([[-left, stern], [-left, bow - L * .16], [(right - left) / 2, bow], [right, bow - L * .16], [right, stern]]),
+    {...about, color: COLORS[s.kind], base: 0, height: B * .35})];
+  const [from, to] = s.kind === 'Passenger' ? [.08, .8] : s.kind === 'Other' ? [.4, .7] : [.04, .15];
+  parts.push(feature('Polygon', shape([[-left + B * .1, stern + L * from], [-left + B * .1, stern + L * to], [right - B * .1, stern + L * to], [right - B * .1, stern + L * from]]),
+    {...about, color: '#e4f0f5', base: B * .35, height: B * (s.kind === 'Passenger' ? .8 : 1)}));
+  return parts;
+}
+function drawShips() {
+  if (!ready || replaying) return;
+  const visible = [...ships.values()].filter(s => passes(s) || s.id === view.ship);
+  setData('ships', visible.map(s => {
+    const sanctioned = Boolean(s.listing && s.listing.sanctioned);
+    return feature('Point', [s.lon, s.lat], {id: s.id, name: s.name, kind: s.kind, color: COLORS[s.kind], course: s.course || 0,
+      moving: s.speed > 0.5 && s.course !== null, hull: s.length >= 5 && s.beam >= 2 && (s.heading ?? s.course) !== null, sanctioned,
+      tip: `${s.name}, ${s.type.toLowerCase()}${sanctioned ? ', sanctioned' : ''}`});
+  }));
+  setData('hulls', visible.flatMap(hull));
+}
+function drawRings() {
+  setData('rings', flags.filter(f => f.priority !== 'Low' || lowOpen).map(f => feature('Point', [f.lon, f.lat],
+    {key: f.key, low: f.priority === 'Low', tip: `${EVENT[f.type]}: ${flagText(f).name}`})));
+}
+
+/* Side panel. view says what it shows: a tab, one ship or one alert */
+let view = {tab: 'alerts'}, drawn = '', lowOpen = false, camera = null;
+const profiles = new Map();
+const topTab = () => { let v = view; while (!v.tab) v = v.back; return v; };
+function show(next) {
+  if (!next.tab && !next.back) next.back = view;
+  if (!next.tab && view.tab) camera = {center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing()};
+  view = next;
+  drawn = '';
+  reticle.remove();
+  for (const source of ['trail', 'gaps', 'links']) setData(source, []);
+  $('content').scrollTop = 0;
+  render();
+  if (view.ship) loadProfile(view.ship);
+  drawSelection();
+}
+function render() {
+  if (document.activeElement && document.activeElement.tagName === 'TEXTAREA') return;   // don't disturb typing
+  const query = $('search').value.trim();
+  for (const b of document.querySelectorAll('nav button')) b.setAttribute('aria-selected', !query && b.dataset.tab === topTab().tab);
+  const {key, build} = query && view.tab ? searchView(query) : view.ship ? shipView() : view.flag ? flagView()
+    : {alerts: alertsView, sanctioned: sanctionedView, fleet: fleetView, guide: guideView}[view.tab]();
+  if (key === drawn) return;                   // nothing changed, so don't disturb the reader
+  drawn = key;
+  $('content').replaceChildren(...build().filter(Boolean));
+}
+function shipRow(s) {
+  const b = make('button', {className: 'row'}, shipName(s.name, s.listing && s.listing.sanctioned),
+    make('span', {className: 'soft', textContent: `${s.type}, ${s.speed > 0.5 ? s.speed + ' knots' : 'stopped'}${s.port ? ', heading to ' + s.port : ''}`}));
+  b.onclick = () => openShip(s.id);
+  return b;
+}
+function flagText(f) {
+  const name = f.title.replace(/ \([^()]*\)$/, '');
+  return {name, what: f.label.slice(f.priority.length + 2 + name.length + 2)};
+}
+const EVENT = {jump: 'Impossible position', meeting: 'Side by side at sea', silence: 'Went silent', identity: 'New name or flag'};
+function sentence(f) {
+  const what = flagText(f).what;
+  if (f.type === 'silence') return what.startsWith('was') ? `W${what.slice(1)}, then heard again` : `S${what.slice(1)} so far`;
+  if (f.type === 'meeting') return `Side by side at sea for ${what}`;
+  if (f.type === 'jump') return `Position ${what.replace(', circling', ', then went in circles')}`;
+  return `Has a ${what}`;
+}
+function flagRow(f) {
+  const b = make('button', {className: 'row'}, shipName(flagText(f).name), make('span', {className: 'soft', textContent: sentence(f)}),
+    f.priority === 'Low' ? null : make('span', {className: `level ${f.priority}`, textContent: `${f.priority} priority`}));
+  b.onclick = () => openFlag(f.key);
+  return b;
+}
+function alertsView() {
+  return {key: 'alerts' + JSON.stringify([flags.map(f => f.key + f.label), flagInfo.ready, flagInfo.sanctions_problem, mapProblem, watched]), build() {
+    const top = flags.filter(f => f.priority !== 'Low'), low = flags.filter(f => f.priority === 'Low');
+    const more = make('details', {open: lowOpen}, make('summary', {textContent: `Low priority (${low.length})`}),
+      para('These usually have a simple explanation, such as a ship sailing out of range.', 'soft'));
+    more.ontoggle = () => { lowOpen = more.open; drawRings(); };
+    for (const type of Object.keys(EVENT)) {
+      const some = low.filter(f => f.type === type);
+      if (some.length) more.append(make('h3', {textContent: `${EVENT[type]} (${some.length})`}), ...some.map(flagRow));
+    }
+    const problems = [mapProblem, flagInfo.sanctions_problem].filter(Boolean);
+    return [
+      problems.length ? make('div', {className: 'notice'}, ...problems.map(p => para(p))) : null,
+      make('h2', {textContent: 'Worth a closer look'}),
+      ...(top.length ? [para('Questions to look into, not proof of wrongdoing.', 'soft'), ...top.map(flagRow)]
+        : [para(!flagInfo.ready ? 'Loading alerts.' : `Nothing right now. Silences take at least 1 hour to spot and meetings 2. Listened so far: ${flagInfo.listened}.`, 'soft')]),
+      low.length ? more : null,
+      watched.length ? make('h2', {textContent: 'Your watchlist'}) : null,
+      ...watched.map(w => {
+        const b = make('button', {className: 'row'}, shipName(w.name), make('span', {className: 'soft', textContent: w.note || 'No note yet'}));
+        b.onclick = () => openShip(w.id);
+        return b;
+      }),
+      make('p', {}, make('a', {href: '/briefing', target: '_blank', textContent: 'Open the daily briefing'})),
+    ];
+  }};
+}
+function sanctionedView() {
+  const all = [...ships.values()].filter(s => s.listing).sort((a, b) => a.name.localeCompare(b.name));
+  const yes = all.filter(s => s.listing.sanctioned), ukraine = all.filter(s => !s.listing.sanctioned);
+  return {key: 'sanctioned' + all.map(s => s.id + s.name + (s.speed > .5) + s.port).join() + flagInfo.sanctioned_seen, build: () => [
+    make('h2', {textContent: `${yes.length} sanctioned ${yes.length === 1 ? 'ship' : 'ships'} on the map`}),
+    para(`${Math.max(flagInfo.sanctioned_seen || 0, yes.length)} seen since you started recording. Being listed doesn't make every voyage illegal.`, 'soft'),
+    ...yes.map(shipRow), ukraine.length ? make('h2', {textContent: `Named by Ukraine only (${ukraine.length})`}) : null, ...ukraine.map(shipRow)]};
+}
+function fleetView() {
+  const base = [...ships.values()].filter(s => allowed(s.kind, Boolean(s.listing && s.listing.sanctioned)));
+  const groups = Object.entries(FACETS).map(([by, of]) => {
+    const counts = new Map();
+    for (const s of base) counts.set(of(s), (counts.get(of(s)) || 0) + 1);
+    return [by, [...counts].sort((a, b) => b[1] - a[1])];
+  });
+  return {key: 'fleet' + JSON.stringify([groups, facet, moreOf]), build: () => [
+    make('h2', {textContent: `${base.length} ships, broken down`}), para('Choose any line to show only those ships on the map.', 'soft'),
+    ...groups.flatMap(([by, counts]) => [make('h3', {textContent: by}), ...counts.slice(0, moreOf === by ? 60 : 6).map(([value, n]) => {
+      const on = Boolean(facet && facet.by === by && facet.value === value);
+      const b = make('button', {className: 'bar'}, make('span', {textContent: value}), make('span', {textContent: n}), make('i'));
+      b.lastChild.style.width = `${Math.max(1, n / counts[0][1] * 100)}%`;
+      b.setAttribute('aria-pressed', on);
+      b.onclick = () => { facet = on ? null : {by, value}; applyFilters(); };
+      return b;
+    }), counts.length > 6 ? button(moreOf === by ? 'Show fewer' : `Show all ${counts.length}`, 'link', () => { moreOf = moreOf === by ? '' : by; render(); }) : null])]};
+}
+let moreOf = '';
+function searchView(query) {
+  const q = query.toLowerCase();
+  const found = [...ships.values()].filter(s => s.name.toLowerCase().includes(q) || String(s.id).startsWith(q) || String(s.imo).startsWith(q)
+    || (s.listing && s.listing.text.toLowerCase().includes(q))).sort((a, b) => a.name.localeCompare(b.name));
+  return {key: 'search' + q + found.map(s => s.id).join(), build: () => [
+    make('h2', {textContent: !found.length ? 'No ships found' : found.length === 1 ? '1 ship found' : `${found.length} ships found`}),
+    found.length ? null : para('Only ships heard in the last 30 minutes can be found. Check the spelling, or try the IMO number.', 'soft'),
+    ...found.slice(0, 40).map(shipRow), found.length > 40 ? para('Showing the first 40. Type more to narrow it down.', 'soft') : null]};
+}
+function guideView() {
+  return {key: 'guide', build: () => [
+    make('h2', {textContent: 'About Skopos'}), para('Skopos (σκοπός) is Greek for a lookout, and for a purpose. It watches Baltic shipping for sanctioned ships, silences, meetings at sea and false positions.'),
+    make('h2', {textContent: 'Reading the map'}),
+    list(['Arrows are moving ships, pointing the way they are going. Dots are stopped.', 'Zoom in close and ships appear in 3D, drawn at the length and width they report.',
+      'A pink ring means the ship is on a government sanctions list. A yellow ring marks an alert.',
+      'Click any ship for its profile. The blue line is its path over the last 24 hours, dashed where there was no signal for over 30 minutes.',
+      'Pink dotted lines join it to ships it has been side by side with.', 'Drag with the right mouse button to tilt and turn the view.']),
+    make('h2', {textContent: 'What the alerts mean'}),
+    list(['Went silent: a moving ship stopped sending its position for an hour or more.',
+      'Side by side at sea: two ships stayed close together in open water for two hours or more. That is how cargo is moved between ships.',
+      'Impossible position: a ship appeared to jump faster than any ship can sail. This is often GPS interference.', 'New name or flag: a ship changed how it identifies itself.']),
+    make('h2', {textContent: 'What it can’t tell you'}),
+    list(['An alert is a question, not proof. Each one lists the innocent explanations too.', 'The signals come from Finnish shore stations, so ships far away can drop out of range.',
+      'It only records while the app is running.', 'Ships type in their own name, size, number and destination, and can get them wrong.'])]};
+}
+
+/* Vessel profile */
+const backButton = () => button('Back', 'link back', goBack);
+function goBack() {
+  if (view.tab) return;
+  const to = view.back;
+  view = {...to};
+  drawn = '';
+  reticle.remove();
+  for (const source of ['trail', 'gaps', 'links']) setData(source, []);
+  $('content').scrollTop = 0;
+  render();
+  if (view.tab) { if (camera) fly(camera, 1600); } else { if (view.ship) { loadProfile(view.ship); focusShip(ships.get(view.ship)); } drawSelection(); }
+}
+function plan(s) {
+  // Seen from above, bow to the right, in true proportion
+  const L = s.length, B = s.beam, h = Math.max(B, L * .06), color = COLORS[s.kind], line = {fill: 'none', stroke: '#07131d', 'stroke-width': L / 260};
+  const g = svg('svg', {viewBox: `${-L * .01} ${-h * .08} ${L * 1.02} ${h * 1.16}`, role: 'img', 'aria-label': `Outline of a ship ${L} by ${B} metres`});
+  g.append(svg('path', {d: `M${L * .02} 0H${L * .84}Q${L * .95} ${B * .08} ${L} ${B / 2}Q${L * .95} ${B * .92} ${L * .84} ${B}H${L * .02}Q0 ${B} 0 ${B * .8}V${B * .2}Q0 0 ${L * .02} 0z`, fill: color}));
+  if (s.kind === 'Tanker') {
+    g.append(svg('path', {d: `M${L * .18} ${B / 2}H${L * .9}M${L * .18} ${B * .44}H${L * .86}`, ...line}));
+    for (let i = 0; i < 6; i++) g.append(svg('path', {d: `M${L * (.24 + i * .1)} ${B * .12}V${B * .88}`, ...line, opacity: i === 3 ? 1 : .45}));
+  } else if (s.kind === 'Cargo') for (let i = 0; i < 5; i++)
+    g.append(svg('rect', {x: L * (.19 + i * .13), y: B * .17, width: L * .105, height: B * .66, ...line}));
+  else if (s.kind === 'Passenger') for (let i = 0; i < 2; i++)
+    g.append(svg('rect', {x: L * (.1 + i * .04), y: B * (.1 + i * .12), width: L * (.7 - i * .12), height: B * (.8 - i * .24), ...line}));
+  if (s.kind !== 'Passenger') g.append(svg('rect', {x: L * .04, y: B * .1, width: L * .1, height: B * .8, fill: '#e4f0f5'}));
+  if (s.bow) g.append(svg('circle', {cx: L - s.bow, cy: s.port_side, r: L / 90, fill: '#07131d', stroke: ICE, 'stroke-width': L / 180}));
+  return make('div', {className: 'plan'}, g, para(`${L} m long and ${B} m wide. Drawn from the size it reports, not a photo.${s.bow ? ' The dot is its position sensor.' : ''}`, 'soft'));
+}
+function compass(s) {
+  const g = svg('svg', {viewBox: '-50 -50 100 100', 'aria-hidden': true}, svg('circle', {r: 46, fill: '#050e16', stroke: '#21404f', 'stroke-width': 2}));
+  for (let a = 0; a < 360; a += 30) g.append(svg('path', {d: `M0-44V${a % 90 ? -39 : -35}`, stroke: a ? '#5b8194' : '#dcebf2', 'stroke-width': 2, transform: `rotate(${a})`}));
+  const angle = s.speed > .5 ? s.course : s.heading ?? s.course;
+  if (angle !== null) g.append(svg('path', {d: 'M0-30 12 22 0 13-12 22z', fill: COLORS[s.kind], transform: `rotate(${angle})`}));
+  return g;
+}
+const POINTS = 'north,north-east,east,south-east,south,south-west,west,north-west'.split(',');
+const direction = a => a === null ? 'Direction not given' : `${Math.round(a)}°, ${POINTS[Math.round(a / 45) % 8]}`;
+function chart(speeds) {
+  const from = speeds[0][0], span = speeds.at(-1)[0] - from, top = Math.max(5, ...speeds.map(p => p[1]));
+  const xy = ([t, v]) => [(t - from) / span * 300, 60 - v / top * 54];
+  // Break the line where nothing was heard for over 30 minutes
+  let line = '', area = '', open = null;
+  speeds.forEach((p, i) => {
+    const [x, y] = xy(p).map(n => n.toFixed(1)), gap = i && p[0] - speeds[i - 1][0] > 1800;
+    if (gap) { area += `L${xy(speeds[i - 1])[0].toFixed(1)} 60z`; open = null; }
+    if (open === null) { line += `M${x} ${y}`; area += `M${x} 60L${x} ${y}`; open = x; } else { line += `L${x} ${y}`; area += `L${x} ${y}`; }
+  });
+  area += `L300 60z`;
+  return make('div', {className: 'chart'}, svg('svg', {viewBox: '0 0 300 62', preserveAspectRatio: 'none', role: 'img', 'aria-label': `Speed over time, up to ${top} knots`},
+    svg('path', {d: area, fill: ICE, opacity: .16}), svg('path', {d: line, fill: 'none', stroke: ICE, 'stroke-width': 1.8, 'vector-effect': 'non-scaling-stroke'}),
+    svg('path', {d: 'M0 60.5H300', stroke: '#21404f'})),
+    make('div', {className: 'ends'}, make('span', {textContent: when(from)}), make('span', {textContent: `Top speed ${top === 5 ? Math.max(...speeds.map(p => p[1])) : top} knots`}), make('span', {textContent: when(speeds.at(-1)[0])})));
+}
+async function loadProfile(id) {
+  try { profiles.set(id, {...await get('/vessel?id=' + id), at: Date.now()}); } catch { return; }
+  if (view.ship === id) { render(); drawSelection(); }
+}
+async function saveWatch(s, watch, note) {
+  const response = await fetch('/watchlist', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: s.id, name: s.name, note, watch})});
+  if (!response.ok) throw new Error('watchlist');
+  document.activeElement.blur();
+  await loadProfile(s.id);
+  await refreshWatched();
+}
+function watchBox(s, p) {
+  const failed = b => { b.textContent = 'Not saved. Try again'; };
+  if (!p.watched) {
+    const b = button('Add to watchlist', 'button', () => saveWatch(s, true, '').catch(() => failed(b)));
+    return make('div', {className: 'actions'}, b);
+  }
+  const text = make('textarea', {value: p.note, placeholder: 'What do you want to remember about this ship?'});
+  text.setAttribute('aria-label', 'Your note');
+  const save = button('Save note', 'button', () => saveWatch(s, true, text.value).then(() => {}).catch(() => failed(save)));
+  const stop = button('Remove from watchlist', 'link', () => saveWatch(s, false, '').catch(() => failed(stop)));
+  return make('div', {}, make('h2', {textContent: 'Your note'}), text, make('div', {className: 'actions'}, save, stop));
+}
+function shipView() {
+  const s = ships.get(view.ship), p = profiles.get(view.ship);
+  if (!s) return {key: 'gone' + view.ship, build: () => [backButton(), para('This ship hasn’t been heard in the last 30 minutes, so there is no live profile.')]};
+  const related = flags.filter(f => idsOf(f).includes(s.id));
+  const heard = document.getElementById('heard');      // changes constantly, so it is updated on its own
+  if (heard) heard.textContent = ago(s.age);
+  const facts = [['Destination', s.port ? `${s.port} (typed as ${s.destination})` : s.destination], ['Expected', s.eta], ['Flag', s.flag],
+    ['Depth in water', s.draught ? `${s.draught} m` : null], ['Hazardous cargo', s.hazard ? `Category ${s.hazard} (A is the most hazardous)` : null],
+    ['Call sign', s.call_sign], ['IMO number', s.imo || null], ['Radio ID (MMSI)', s.id]].filter(f => f[1]);
+  const {at, ...stable} = p || {};
+  return {key: 'ship' + JSON.stringify([facts, s.name, s.speed, s.course, s.heading, s.nav, s.listing, s.length, related.map(f => f.key + f.label), stable]), build() {
+    const timeline = p ? [...p.timeline, ...related.map(f => ({time: f.time, text: sentence(f), flag: true}))].sort((a, b) => b.time - a.time) : [];
+    return [backButton(), make('h2', {className: 'big', textContent: s.name}), para(`${s.type}. ${s.nav === 'Not given' ? (s.speed > .5 ? 'Moving' : 'Stopped') : s.nav}.`, 'soft'),
+      s.listing ? make('div', {className: 'notice'}, para(s.listing.text), make('a', {href: s.listing.url, target: '_blank', rel: 'noopener', textContent: 'Read the listing on OpenSanctions'})) : null,
+      s.length >= 5 && s.beam >= 2 ? plan(s) : null,
+      make('div', {className: 'motion'}, compass(s), make('div', {}, make('strong', {textContent: s.speed === null ? 'Speed not given' : `${s.speed} knots`}),
+        make('div', {textContent: direction(s.speed > .5 ? s.course : s.heading ?? s.course)}), make('div', {className: 'soft', id: 'heard', textContent: ago(s.age)}))),
+      p && p.speeds.length > 3 ? make('h2', {textContent: 'Speed'}) : null, p && p.speeds.length > 3 ? chart(p.speeds) : null,
+      related.length ? make('h2', {textContent: 'Alerts'}) : null, ...related.map(flagRow),
+      make('h2', {textContent: 'Details'}), make('dl', {}, ...facts.concat(p ? [['Sailed in 24 hours', `${p.sailed} km recorded`]] : []).flatMap(([k, v]) => [make('dt', {textContent: k}), make('dd', {textContent: v})])),
+      p && p.links.length ? make('h2', {textContent: 'Connections'}) : null,
+      ...(p ? p.links : []).map(link => {
+        const b = make('button', {className: 'row'}, shipName(link.name), make('span', {className: 'soft', textContent: link.text}));
+        b.onclick = () => openShip(link.id);
+        return b;
+      }),
+      timeline.length ? make('h2', {textContent: 'Timeline'}) : null,
+      timeline.length ? make('ol', {}, ...timeline.map(t => make('li', {className: t.flag ? 'flag' : ''}, make('span', {textContent: t.text}), make('span', {className: 'soft', textContent: when(t.time)})))) : null,
+      p ? watchBox(s, p) : para('Loading history.', 'soft')];
+  }};
+}
+function flagView() {
+  const f = flags.find(f => f.key === view.flag);
+  if (!f) return {key: 'gone' + view.flag, build: () => [backButton(), para('This alert is more than 48 hours old, or no longer holds up.')]};
+  const about = idsOf(f).map(id => ships.get(id)).filter(Boolean);
+  return {key: 'flag' + JSON.stringify([f, about.map(s => [s.id, s.speed])]), build: () => [
+    backButton(), make('h2', {className: 'big', textContent: flagText(f).name}), para(`${sentence(f)}. Started ${when(f.time)}.`),
+    make('span', {className: `level ${f.priority}`, textContent: `${f.priority} priority`}),
+    make('h2', {textContent: 'What we know'}), list(f.evidence), make('h2', {textContent: 'Innocent explanations'}), list(f.innocent),
+    para(f.status, 'soft'), about.length ? make('h2', {textContent: 'Open the full profile'}) : null, ...about.map(shipRow)]};
+}
+
+/* Selecting things */
+// Alert keys look like "s230123456-1798..." or "m230123456-230654321-1798..."
+const idsOf = f => f.key.slice(1).split('-').slice(0, f.type === 'meeting' ? 2 : 1).map(Number);
+const reticle = new maplibregl.Marker({element: make('div', {className: 'reticle'})});
+function focusShip(s) {
+  if (!s) return;
+  away = false;
+  const angle = s.heading ?? s.course;
+  // Come in close enough for the hull to fill a good part of the view
+  const close = s.length >= 5 && angle !== null ? Math.min(16.3, Math.max(13.6, Math.log2(39135 * 200 / s.length))) : 12;
+  fly({center: middle(s), zoom: close, pitch: 58, bearing: angle === null ? 0 : angle - 55}, 3000);
+}
+function openShip(id) {
+  stopReplay();
+  $('search').value = '';
+  show({ship: id});
+  focusShip(ships.get(id));
+}
+function openFlag(key) {
+  stopReplay();
+  const f = flags.find(f => f.key === key);
+  $('search').value = '';
+  show({flag: key});
+  if (!f) return;
+  away = false;
+  if (f.to) {
+    const box = new maplibregl.LngLatBounds([f.lon, f.lat], [f.lon, f.lat]).extend([f.to[1], f.to[0]]);
+    const to = map.cameraForBounds(box, {padding: 90, maxZoom: 11});
+    fly({center: to.center, zoom: to.zoom - .6, pitch: 0, bearing: 0});
+  } else fly({center: [f.lon, f.lat], zoom: f.type === 'meeting' ? 14.5 : 10.5, pitch: f.type === 'meeting' ? 55 : 30, bearing: 0});
+}
+async function drawSelection() {
+  const current = view, f = view.flag && flags.find(f => f.key === view.flag), s = view.ship && ships.get(view.ship);
+  const ids = f ? idsOf(f) : view.ship ? [view.ship] : [];
+  const at = f || s;
+  if (at) {
+    reticle.getElement().classList.toggle('alert', Boolean(f));
+    reticle.setLngLat(s ? middle(s) : [at.lon, at.lat]);
+    if (!reticle.getElement().isConnected) reticle.addTo(map);
+  }
+  if (!ids.length) return;
+  let paths;
+  try { paths = await Promise.all(ids.map(id => get('/trail?id=' + id))); } catch { return; }
+  if (current !== view) return;
+  const solid = [], gaps = [];
+  for (const points of paths) for (let i = 1; i < points.length; i++) {
+    const [a, b] = [points[i - 1], points[i]];
+    (b[2] - a[2] > 1800 ? gaps : solid).push([[a[1], a[0]], [b[1], b[0]]]);
+  }
+  setData('trail', [feature('MultiLineString', solid)]);
+  setData('gaps', [feature('MultiLineString', gaps)]);
+  const p = s && profiles.get(s.id);
+  setData('links', p ? p.links.map(link => {
+    const other = ships.get(link.id) || link;
+    return feature('LineString', [[s.lon, s.lat], [other.lon, other.lat]]);
+  }) : []);
+}
+
+/* Live data */
+let lastSelection = 0, lastUpdate = null;
+async function refresh() {
+  let data;
+  try { data = await get('/ships'); } catch {
+    $('status').className = 'bad';
+    $('status').textContent = 'The app has stopped. Double-click start.bat to start it again.';
+    return;
+  }
+  const ok = data.status === 'Connected' && data.updated !== null && data.updated < 120;
+  $('status').className = ok || data.updated === null ? '' : 'bad';
+  $('status').textContent = replaying ? 'Replaying saved positions' : data.updated === null ? 'Connecting to the ship feed'
+    : ok ? `${data.ships.length} ships, updated ${ago(data.updated)}` : `Ship feed problem. Last update ${ago(data.updated)}, trying again.`;
+  ships = new Map(data.ships.map(s => [s.id, s]));
+  // Redraw only when new positions have arrived
+  if (!replaying && (lastUpdate === null || data.updated < lastUpdate || !data.updated)) drawShips();
+  lastUpdate = data.updated;
+  if (view.ship && !replaying && Date.now() - lastSelection > 20000) { lastSelection = Date.now(); loadProfile(view.ship); }
+  const count = data.ships.filter(s => s.listing && s.listing.sanctioned).length;
+  document.querySelector('[data-tab=sanctioned]').textContent = count ? `Sanctioned (${count})` : 'Sanctioned';
+  if (count !== listedCount) { listedCount = count; drawShips(); }
+  render();
+}
+let listedCount = 0;
+async function refreshFlags() {
+  try { flagInfo = {...await get('/flags'), ready: true}; } catch {
+    if (!flagInfo.ready) setTimeout(refreshFlags, 1500);
+    return;
+  }
+  flags = flagInfo.flags;
+  const top = flags.filter(f => f.priority !== 'Low').length;
+  document.querySelector('[data-tab=alerts]').textContent = top ? `Alerts (${top})` : 'Alerts';
+  drawRings();
+  render();
+}
+async function refreshWatched() {
+  try { watched = await get('/watchlist'); } catch { return; }
+  render();
+}
+
+/* Replay */
+let tracks = [], timer = null;
+function bearing(a, b) {
+  const x = (b[2] - a[2]) * Math.cos(a[1] * Math.PI / 180), y = b[1] - a[1];
+  return Math.hypot(x, y) < .0015 ? null : Math.atan2(x, y) * 180 / Math.PI;   // about 170 metres
+}
+function drawReplay() {
+  const t = +$('slider').value, features = [];
+  $('clock').textContent = when(t);
+  for (const s of tracks) {
+    let i = -1;                                // the last position heard by this time
+    for (let lo = 0, hi = s.track.length - 1; lo <= hi;) {
+      const mid = (lo + hi) >> 1;
+      if (s.track[mid][0] <= t) { i = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (i < 0 || t - s.track[i][0] >= 1800 || !allowed(s.kind, s.sanctioned)) continue;
+    const course = i ? bearing(s.track[i - 1], s.track[i]) : null;
+    features.push(feature('Point', [s.track[i][2], s.track[i][1]], {name: s.name, kind: s.kind, color: COLORS[s.kind], course: course || 0,
+      moving: course !== null, hull: false, sanctioned: s.sanctioned, tip: s.name}));
+  }
+  setData('ships', features);
+}
+function play(on) {
+  clearInterval(timer);
+  timer = null;
+  $('play').textContent = on ? 'Pause' : 'Play';
+  if (!on) return;
+  if (+$('slider').value >= +$('slider').max) $('slider').value = $('slider').min;
+  timer = setInterval(() => {
+    $('slider').value = +$('slider').value + 300;
+    drawReplay();
+    if (+$('slider').value >= +$('slider').max) play(false);
+  }, 200);
+}
+async function startReplay() {
+  $('replay').textContent = 'Loading';
+  tracks = await get('/replay');
+  if (!tracks.length) { $('replay').textContent = 'Nothing recorded yet'; return; }
+  if (!view.tab) show({tab: topTab().tab});
+  replaying = true;
+  facet = null;
+  $('chip').hidden = true;
+  away = false;
+  fly({...HOME, pitch: 0});
+  setData('hulls', []);
+  // The ends must be multiples of the step, or the slider can't reach them
+  $('slider').min = Math.floor(Math.min(...tracks.map(s => s.track[0][0])) / 300) * 300;
+  $('slider').max = Math.ceil(Math.max(...tracks.map(s => s.track.at(-1)[0])) / 300) * 300;
+  $('slider').value = $('slider').min;
+  $('player').hidden = false;
+  $('replay').textContent = 'Back to live';
+  $('status').textContent = 'Replaying saved positions';
+  drawReplay();
+  play(true);
+}
+function stopReplay() {
+  if (!replaying) return;
+  replaying = false;
+  play(false);
+  tracks = [];
+  $('player').hidden = true;
+  $('replay').textContent = 'Replay 24 hours';
+  drawShips();
+  refresh();
+}
+$('replay').onclick = () => replaying ? stopReplay() : startReplay().catch(() => { $('replay').textContent = 'Replay failed. Try again'; });
+$('play').onclick = () => play(timer === null);
+$('slider').oninput = () => { play(false); drawReplay(); };
+
+/* Controls */
+for (const b of document.querySelectorAll('nav button')) b.onclick = () => { $('search').value = ''; show({tab: b.dataset.tab}); };
+$('search').oninput = () => { if (!view.tab) show({tab: topTab().tab}); $('content').scrollTop = 0; render(); };
+addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.target.tagName === 'TEXTAREA') return;
+  if ($('search').value) { $('search').value = ''; render(); } else goBack();
+});
+
+showGlobeButton();
+render();
+refresh();
+refreshFlags();
+refreshWatched();
+setInterval(refresh, 2000);
+setInterval(refreshFlags, 10000);
+</script>
+</body>
+</html>
