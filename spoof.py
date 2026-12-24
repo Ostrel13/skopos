@@ -13,6 +13,9 @@ the false positions form a circle, or if other ships nearby jumped too. Both
 suggest that someone is interfering with GPS in the area, so the ship is more
 likely a victim than a cheat.
 
+If SPOT_SHIPS or more ships land on the same false spot, they become one Medium
+alert instead. No ship is singled out, but the interference is worth a look.
+
 Two ideas were tried on real data and left out: comparing reported speed with
 actual movement flagged mostly ferries and pilot boats, and very straight tracks
 are normal for a ship on autopilot.
@@ -27,6 +30,8 @@ JUMP_KM = 5
 MAX_SPEED = 60            # knots; faster than any ferry in the area
 SAME_EVENT = 3600         # seconds
 AREA_KM = 50              # other ships jumping this close suggest interference
+SPOT_KM = 3               # false positions this close count as the same spot
+SPOT_SHIPS = 3            # how many ships must land there to show coordinated interference
 CIRCLE_POINTS = 6         # how many false positions are needed to test for a circle
 CIRCLE_FIT = 0.1          # how evenly they must sit around the centre
 
@@ -71,6 +76,76 @@ def find_events(db, since):
     return events
 
 
+def is_return(db, jump):
+    """True if a jump goes back to where the ship had already been, so it ends a false position."""
+    ship_id, _, from_time, _, _, lat, lon = jump[:7]
+    dlat = SPOT_KM / 111.2
+    dlon = dlat / math.cos(math.radians(lat))
+    return db.execute("SELECT 1 FROM positions WHERE ship_id = ? AND heard < ? AND speed <= ?"
+                      " AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? LIMIT 1",
+                      (ship_id, from_time, MAX_SPEED, lat - dlat, lat + dlat,
+                       lon - dlon, lon + dlon)).fetchone() is not None
+
+
+def drop_returns(db, events):
+    """Start each event at its first jump away, and drop events that only go back."""
+    kept = []
+    for event in events:
+        while event and is_return(db, event[0]):
+            event = event[1:]
+        if event:
+            kept.append(event)
+    return kept
+
+
+def find_shared_spots(events):
+    """Group events where several ships were moved to the same false position."""
+    groups, used = [], set()
+    for event in events:
+        spot = event[0][5:7]
+        group = [e for e in events if id(e) not in used
+                 and any(distance_km(*spot, *jump[5:7]) <= SPOT_KM for jump in e)]
+        if len({e[0][0] for e in group}) >= SPOT_SHIPS:
+            groups.append((spot, group))
+            used.update(id(e) for e in group)
+    return groups, [e for e in events if id(e) not in used]
+
+
+def report_spot(db, spot, group, listings, now):
+    """Describe one false position shared by several ships."""
+    ships = {}
+    for event in group:
+        ship_id = event[0][0]
+        if ship_id not in ships:
+            name, kind, imo = db.execute("SELECT name, kind, imo FROM ships WHERE ship_id = ?",
+                                         (ship_id,)).fetchone()
+            ships[ship_id] = (name, kind, listings.get(imo), event[0])
+    # Lead with a sanctioned ship if there is one, then with a named one
+    lead = max(ships, key=lambda i: (bool(ships[i][2]), ships[i][0] != "Unknown"))
+    others = len(ships) - 1
+    jump = ships[lead][3]
+    start = min(event[0][1] for event in group)
+    away = [distance_km(*x[3][3:5], *spot) for x in ships.values()]
+    names = [x[0] for x in ships.values() if x[0] != "Unknown"]
+    evidence = [f"{len(ships)} ships appeared at the same false spot, near"
+                f" {spot[0]:.2f}, {spot[1]:.2f}. They were really {min(away):.0f} to"
+                f" {max(away):.0f} km away.",
+                f"Named ships: {', '.join(names)}."]
+    evidence += [f"{name}: {sanctions.describe(listing, name)}"
+                 for name, _, listing, _ in ships.values() if listing]
+    title = f"{ships[lead][0]} and {others} other ships"
+    return {
+        "type": "jump", "key": f"j{lead}-{start}", "ids": list(ships), "lat": jump[3], "lon": jump[4],
+        "to": spot, "time": start, "priority": "Medium", "title": f"{title} (GPS interference)",
+        "status": "Ring: last believable position of the first ship named.",
+        "label": f"Medium: {title}, moved to the same false spot",
+        "evidence": evidence,
+        "innocent": ["GPS interference: ships that share one false spot are being fed the same false"
+                     " signal. They are almost certainly victims.",
+                     "The interference may be aimed at something else, such as drones. This data"
+                     " can't show who sent it or why."]}
+
+
 def find_circle(points):
     """Return (radius in km, number of points) if the points sit on a circle."""
     if len(points) < CIRCLE_POINTS:
@@ -87,9 +162,10 @@ def find_circle(points):
 
 
 def report(db, now, listings, look_back=LOOK_BACK):
-    events = find_events(db, now - look_back)
-    flags = []
-    for event in events:
+    events = drop_returns(db, find_events(db, now - look_back))
+    spots, single = find_shared_spots(events)
+    flags = [report_spot(db, spot, group, listings, now) for spot, group in spots]
+    for event in single:
         ship_id, first, start, lat, lon = event[0][:5]
         last = event[-1][1]
         name, kind, imo = db.execute("SELECT name, kind, imo FROM ships WHERE ship_id = ?",
@@ -126,7 +202,7 @@ def report(db, now, listings, look_back=LOOK_BACK):
         priority = ("Low", "Medium", "High")[max(level, 0)]
         ongoing = now - last < SAME_EVENT
         flags.append({
-            "type": "jump", "key": f"j{ship_id}-{first}", "lat": lat, "lon": lon,
+            "type": "jump", "key": f"j{ship_id}-{first}", "ids": [ship_id], "lat": lat, "lon": lon,
             "to": landed, "time": first, "priority": priority, "title": f"{name} ({kind})",
             "status": "Ring: last believable position."
                       + (" Jumped within the last hour." if ongoing else ""),

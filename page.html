@@ -32,6 +32,10 @@
   #status { color: var(--soft); }
   #status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #54d69a; }
   #status.bad { color: var(--alert); } #status.bad::before { background: var(--alert); }
+  #regions { display: flex; margin-top: 12px; border: 1px solid #4a6b7c; border-radius: 3px; }
+  #regions button { flex: auto; padding: 5px 10px; text-align: center; color: var(--soft); }
+  #regions button + button { border-left: 1px solid #4a6b7c; }
+  #regions button[aria-pressed=true] { background: var(--raise); color: var(--text); font-weight: 600; box-shadow: inset 0 -2px var(--ice); }
   #search { width: 100%; margin-top: 12px; padding: 7px 11px; background: var(--deep); border: 1px solid #4a6b7c; border-radius: 3px; }
   ::placeholder { color: var(--soft); opacity: 1; }
   nav { display: flex; gap: 20px; padding: 0 20px; border-bottom: 1px solid var(--line); }
@@ -116,6 +120,10 @@
       <path d="M32 20.5 40 42l-8-4.5L24 42z" fill="#0a1a26"/>
     </svg>Skopos</h1>
     <div id="status" role="status">Connecting</div>
+ <div id="regions" role="group" aria-label="Region">
+      <button data-region="baltic" aria-pressed="true">Baltic</button>
+      <button data-region="aegean" aria-pressed="false">Aegean and Istanbul</button>
+    </div>
     <input id="search" type="search" placeholder="Find a ship by name or number" aria-label="Find a ship by name or number">
   </header>
   <nav role="tablist">
@@ -177,13 +185,18 @@ async function get(path) {
 }
 
 /* The globe. Land and sea come from OpenFreeMap; everything else is drawn here */
-const HOME = {center: [25.4, 59.75], zoom: 6.7, pitch: 30, bearing: 0};
+const REGIONS = {
+  baltic: {name: 'Baltic', home: {center: [25.4, 59.75], zoom: 6.7, pitch: 30, bearing: 0}},
+  aegean: {name: 'Aegean and Istanbul', home: {center: [27.2, 38.7], zoom: 6, pitch: 20, bearing: 0}},
+};
+let region = 'baltic';
+const home = () => REGIONS[region].home;
 const SPACE = {center: [18, 38], zoom: 1.6, pitch: 0, bearing: 0};
 const name = ['coalesce', ['get', 'name_en'], ['get', 'name:latin'], ['get', 'name']];
 const words = (size, color) => ({layout: {'text-field': name, 'text-font': ['Noto Sans Regular'], 'text-size': size, 'text-max-width': 8},
   paint: {'text-color': color, 'text-halo-color': '#07131d', 'text-halo-width': 1.4}});
 const land = {source: 'world', type: 'fill'};
-const map = new maplibregl.Map({container: 'map', ...(calm ? HOME : {...SPACE, center: [-40, 30]}), maxPitch: 75, attributionControl: false,
+const map = new maplibregl.Map({container: 'map', ...(calm ? home() : {...SPACE, center: [-40, 30]}), maxPitch: 75, attributionControl: false,
   style: {version: 8, projection: {type: 'globe'}, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sky: {'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 4, 1, 7, 0]},
     sources: {world: {type: 'vector', url: 'https://tiles.openfreemap.org/planet'}},
@@ -205,7 +218,7 @@ const map = new maplibregl.Map({container: 'map', ...(calm ? HOME : {...SPACE, c
       {id: 'towns', type: 'symbol', source: 'world', 'source-layer': 'place', minzoom: 5, filter: ['in', ['get', 'class'], ['literal', ['city', 'town']]], ...words(12.5, '#90adbb')},
     ]}});
 map.addControl(new maplibregl.AttributionControl({compact: false, customAttribution:
-  'Ships: Fintraffic / digitraffic.fi, CC BY 4.0 | Sanctions: OpenSanctions, CC BY-NC 4.0'}));
+  'Ships: Fintraffic / digitraffic.fi, CC BY 4.0, Open Waters AIS and AISHub contributors | Sanctions: OpenSanctions, CC BY-NC 4.0'}));
 map.on('error', e => {
   if (e.sourceId === 'world' && !mapProblem) { mapProblem = 'The map background didn\'t load. Ships still work. Check your internet connection and reload.'; render(); }
 });
@@ -222,13 +235,13 @@ const room = () => narrow() ? {left: 0, top: 0, right: 0, bottom: 0} : {left: 39
 const fly = (to, duration = 2200) => { spinning = false; showGlobeButton(); calm ? map.jumpTo({...to, padding: room()}) : map.flyTo({padding: room(), duration, essential: true, ...to}); };
 
 let spinning = false, away = !calm;           // away means we are looking at the whole globe
-function showGlobeButton() { $('globe').textContent = away ? 'Go to the Baltic' : 'Globe view'; }
+function showGlobeButton() { $('globe').textContent = away ? 'Back to the region' : 'Globe view'; }
 $('globe').onclick = () => {
   away = !away;
   if (away) {
     fly(SPACE, 3000);
     if (!calm) map.once('moveend', () => { if (away) { spinning = true; spin(); } });
-  } else fly(HOME, 3000);
+  } else fly(home(), 3000);
 };
 function spin() {
   if (!spinning) return;
@@ -279,7 +292,7 @@ map.on('load', () => {
   ready = true;
   drawShips();
   drawRings();
-  if (!calm) setTimeout(() => { if (away && !view.ship && !view.flag) { away = false; fly(HOME, 5200); } }, 900);
+  if (!calm) setTimeout(() => { if (away && !view.ship && !view.flag) { away = false; fly(home(), 5200); } }, 900);
 });
 function under(point) {
   if (!ready) return null;
@@ -368,6 +381,15 @@ function drawShips() {
   }));
   setData('hulls', visible.flatMap(hull));
 }
+// Lists cover the chosen region; the map and the search cover both
+const flagRegion = f => f.lat > 50 ? 'baltic' : 'aegean';
+const flagsHere = () => flags.filter(f => flagRegion(f) === region);
+const shipsHere = () => [...ships.values()].filter(s => s.region === region);
+function setRegion(next) {
+  region = next;
+  for (const b of document.querySelectorAll('#regions button')) b.setAttribute('aria-pressed', b.dataset.region === region);
+  count();
+}
 function drawRings() {
   setData('rings', flags.filter(f => f.priority !== 'Low' || lowOpen).map(f => feature('Point', [f.lon, f.lat],
     {key: f.key, low: f.priority === 'Low', tip: `${EVENT[f.type]}: ${flagText(f).name}`})));
@@ -424,8 +446,8 @@ function flagRow(f) {
   return b;
 }
 function alertsView() {
-  return {key: 'alerts' + JSON.stringify([flags.map(f => f.key + f.label), flagInfo.ready, flagInfo.sanctions_problem, mapProblem, watched]), build() {
-    const top = flags.filter(f => f.priority !== 'Low'), low = flags.filter(f => f.priority === 'Low');
+  return {key: 'alerts' + JSON.stringify([region, flags.map(f => f.key + f.label), flagInfo.ready, flagInfo.sanctions_problem, mapProblem, watched]), build() {
+    const top = flagsHere().filter(f => f.priority !== 'Low'), low = flagsHere().filter(f => f.priority === 'Low');
     const more = make('details', {open: lowOpen}, make('summary', {textContent: `Low priority (${low.length})`}),
       para('These usually have a simple explanation, such as a ship sailing out of range.', 'soft'));
     more.ontoggle = () => { lowOpen = more.open; drawRings(); };
@@ -438,7 +460,7 @@ function alertsView() {
       problems.length ? make('div', {className: 'notice'}, ...problems.map(p => para(p))) : null,
       make('h2', {textContent: 'Worth a closer look'}),
       ...(top.length ? [para('Questions to look into, not proof of wrongdoing.', 'soft'), ...top.map(flagRow)]
-        : [para(!flagInfo.ready ? 'Loading alerts.' : `Nothing right now. Silences take at least 1 hour to spot and meetings 2. Listened so far: ${flagInfo.listened}.`, 'soft')]),
+        : [para(!flagInfo.ready ? 'Loading alerts.' : `Nothing right now. Silences take at least 1 hour to spot and meetings 2. Listened so far: ${flagInfo.listened[region]}.`, 'soft')]),
       low.length ? more : null,
       watched.length ? make('h2', {textContent: 'Your watchlist'}) : null,
       ...watched.map(w => {
@@ -451,15 +473,15 @@ function alertsView() {
   }};
 }
 function sanctionedView() {
-  const all = [...ships.values()].filter(s => s.listing).sort((a, b) => a.name.localeCompare(b.name));
+  const all = shipsHere().filter(s => s.listing).sort((a, b) => a.name.localeCompare(b.name));
   const yes = all.filter(s => s.listing.sanctioned), ukraine = all.filter(s => !s.listing.sanctioned);
-  return {key: 'sanctioned' + all.map(s => s.id + s.name + (s.speed > .5) + s.port).join() + flagInfo.sanctioned_seen, build: () => [
+  return {key: 'sanctioned' + region + all.map(s => s.id + s.name + (s.speed > .5) + s.port).join() + JSON.stringify(flagInfo.sanctioned_seen), build: () => [
     make('h2', {textContent: `${yes.length} sanctioned ${yes.length === 1 ? 'ship' : 'ships'} on the map`}),
-    para(`${Math.max(flagInfo.sanctioned_seen || 0, yes.length)} seen since you started recording. Being listed doesn't make every voyage illegal.`, 'soft'),
+    para(`${Math.max(flagInfo.ready ? flagInfo.sanctioned_seen[region] : 0, yes.length)} seen since you started recording. Being listed doesn't make every voyage illegal.`, 'soft'),
     ...yes.map(shipRow), ukraine.length ? make('h2', {textContent: `Named by Ukraine only (${ukraine.length})`}) : null, ...ukraine.map(shipRow)]};
 }
 function fleetView() {
-  const base = [...ships.values()].filter(s => allowed(s.kind, Boolean(s.listing && s.listing.sanctioned)));
+  const base = shipsHere().filter(s => allowed(s.kind, Boolean(s.listing && s.listing.sanctioned)));
   const groups = Object.entries(FACETS).map(([by, of]) => {
     const counts = new Map();
     for (const s of base) counts.set(of(s), (counts.get(of(s)) || 0) + 1);
@@ -488,7 +510,7 @@ function searchView(query) {
 }
 function guideView() {
   return {key: 'guide', build: () => [
-    make('h2', {textContent: 'About Skopos'}), para('Skopos (σκοπός) is Greek for a lookout, and for a purpose. It watches Baltic shipping for sanctioned ships, silences, meetings at sea and false positions.'),
+    make('h2', {textContent: 'About Skopos'}), para('Skopos (σκοπός) is Greek for a lookout, and for a purpose. It watches ships in the Baltic and the Aegean for sanctioned ships, silences, meetings at sea and false positions.'),
     make('h2', {textContent: 'Reading the map'}),
     list(['Arrows are moving ships, pointing the way they are going. Dots are stopped.', 'Zoom in close and ships appear in 3D, drawn at the length and width they report.',
       'A pink ring means the ship is on a government sanctions list. A yellow ring marks an alert.',
@@ -499,7 +521,8 @@ function guideView() {
       'Side by side at sea: two ships stayed close together in open water for two hours or more. That is how cargo is moved between ships.',
       'Impossible position: a ship appeared to jump faster than any ship can sail. This is often GPS interference.', 'New name or flag: a ship changed how it identifies itself.']),
     make('h2', {textContent: 'What it can’t tell you'}),
-    list(['An alert is a question, not proof. Each one lists the innocent explanations too.', 'The signals come from Finnish shore stations, so ships far away can drop out of range.',
+    list(['An alert is a question, not proof. Each one lists the innocent explanations too.', 'Baltic signals come from Finnish shore stations, so ships far away can drop out of range.',
+      'In the Aegean, volunteers run the stations. Coverage is good around Piraeus and Istanbul, thin in open water, and missing south of Crete and in the Laconian Gulf.',
       'It only records while the app is running.', 'Ships type in their own name, size, number and destination, and can get them wrong.'])]};
 }
 
@@ -624,7 +647,7 @@ function flagView() {
 
 /* Selecting things */
 // Alert keys look like "s230123456-1798..." or "m230123456-230654321-1798..."
-const idsOf = f => f.key.slice(1).split('-').slice(0, f.type === 'meeting' ? 2 : 1).map(Number);
+const idsOf = f => f.ids || f.key.slice(1).split('-').slice(0, f.type === 'meeting' ? 2 : 1).map(Number);
 const reticle = new maplibregl.Marker({element: make('div', {className: 'reticle'})});
 function focusShip(s) {
   if (!s) return;
@@ -636,6 +659,7 @@ function focusShip(s) {
 }
 function openShip(id) {
   stopReplay();
+  if (ships.has(id)) setRegion(ships.get(id).region);
   $('search').value = '';
   show({ship: id});
   focusShip(ships.get(id));
@@ -643,6 +667,7 @@ function openShip(id) {
 function openFlag(key) {
   stopReplay();
   const f = flags.find(f => f.key === key);
+  if (f) setRegion(flagRegion(f));
   $('search').value = '';
   show({flag: key});
   if (!f) return;
@@ -681,7 +706,7 @@ async function drawSelection() {
 }
 
 /* Live data */
-let lastSelection = 0, lastUpdate = null;
+let lastSelection = 0, lastAges = null;
 async function refresh() {
   let data;
   try { data = await get('/ships'); } catch {
@@ -689,29 +714,37 @@ async function refresh() {
     $('status').textContent = 'The app has stopped. Double-click start.bat to start it again.';
     return;
   }
-  const ok = data.status === 'Connected' && data.updated !== null && data.updated < 120;
-  $('status').className = ok || data.updated === null ? '' : 'bad';
-  $('status').textContent = replaying ? 'Replaying saved positions' : data.updated === null ? 'Connecting to the ship feed'
-    : ok ? `${data.ships.length} ships, updated ${ago(data.updated)}` : `Ship feed problem. Last update ${ago(data.updated)}, trying again.`;
+  const now = data.regions[region], updated = now.updated;
+  const ok = now.status === 'Connected' && updated !== null && updated < 240;
   ships = new Map(data.ships.map(s => [s.id, s]));
-  // Redraw only when new positions have arrived
-  if (!replaying && (lastUpdate === null || data.updated < lastUpdate || !data.updated)) drawShips();
-  lastUpdate = data.updated;
+  $('status').className = ok || (updated === null && now.status === 'Starting') ? '' : 'bad';
+  $('status').textContent = replaying ? 'Replaying saved positions' : ok ? `${shipsHere().length} ships, updated ${ago(updated)}`
+    : now.status === 'Starting' ? 'Connecting to the ship feed'
+    : updated === null ? 'Can\'t reach the ship feed for this region. Trying again.' : `Ship feed problem. Last update ${ago(updated)}, trying again.`;
+  // Redraw only when new positions have arrived for either region
+  const ages = Object.values(data.regions).map(r => r.updated ?? Infinity);
+  if (!replaying && (!lastAges || ages.some((age, i) => age < lastAges[i] || !age))) drawShips();
+  lastAges = ages;
   if (view.ship && !replaying && Date.now() - lastSelection > 20000) { lastSelection = Date.now(); loadProfile(view.ship); }
-  const count = data.ships.filter(s => s.listing && s.listing.sanctioned).length;
-  document.querySelector('[data-tab=sanctioned]').textContent = count ? `Sanctioned (${count})` : 'Sanctioned';
-  if (count !== listedCount) { listedCount = count; drawShips(); }
+  const listed = data.ships.filter(s => s.listing).length;
+  if (listed !== listedCount) { listedCount = listed; drawShips(); }
+  count();
   render();
 }
 let listedCount = 0;
+function count() {
+  const sanctioned = shipsHere().filter(s => s.listing && s.listing.sanctioned).length;
+  const top = flagsHere().filter(f => f.priority !== 'Low').length;
+  document.querySelector('[data-tab=sanctioned]').textContent = sanctioned ? `Sanctioned (${sanctioned})` : 'Sanctioned';
+  document.querySelector('[data-tab=alerts]').textContent = top ? `Alerts (${top})` : 'Alerts';
+}
 async function refreshFlags() {
   try { flagInfo = {...await get('/flags'), ready: true}; } catch {
     if (!flagInfo.ready) setTimeout(refreshFlags, 1500);
     return;
   }
   flags = flagInfo.flags;
-  const top = flags.filter(f => f.priority !== 'Low').length;
-  document.querySelector('[data-tab=alerts]').textContent = top ? `Alerts (${top})` : 'Alerts';
+  count();
   drawRings();
   render();
 }
@@ -763,7 +796,7 @@ async function startReplay() {
   facet = null;
   $('chip').hidden = true;
   away = false;
-  fly({...HOME, pitch: 0});
+  fly({...home(), pitch: 0});
   setData('hulls', []);
   // The ends must be multiples of the step, or the slider can't reach them
   $('slider').min = Math.floor(Math.min(...tracks.map(s => s.track[0][0])) / 300) * 300;
@@ -790,6 +823,17 @@ $('play').onclick = () => play(timer === null);
 $('slider').oninput = () => { play(false); drawReplay(); };
 
 /* Controls */
+for (const b of document.querySelectorAll('#regions button')) b.onclick = () => {
+  stopReplay();
+  $('search').value = '';
+  setRegion(b.dataset.region);
+  facet = null;
+  away = false;
+  show({tab: topTab().tab});
+  applyFilters();
+  refresh();
+  fly(home(), 3500);
+};
 for (const b of document.querySelectorAll('nav button')) b.onclick = () => { $('search').value = ''; show({tab: b.dataset.tab}); };
 $('search').oninput = () => { if (!view.tab) show({tab: topTab().tab}); $('content').scrollTop = 0; render(); };
 addEventListener('keydown', e => {

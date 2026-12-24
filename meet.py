@@ -70,7 +70,7 @@ def close_pairs(ships):
 def detect(db, now, listings):
     """Go through history in steps, continuing from where we stopped last time."""
     row = db.execute("SELECT time FROM meeting_progress WHERE id = 1").fetchone()
-    first = db.execute("SELECT MIN(time) FROM checks").fetchone()[0]
+    first = db.execute("SELECT MIN(time) FROM listening").fetchone()[0]
     if first is None:
         return
     time = max(row[0] if row else first, now - LOOK_BACK) + STEP
@@ -80,7 +80,7 @@ def detect(db, now, listings):
         "SELECT a, b, start, last, together FROM meetings WHERE ended = 0")}
     while time <= now:
         # Skip steps when we were not listening
-        if db.execute("SELECT 1 FROM checks WHERE time BETWEEN ? AND ? LIMIT 1",
+        if db.execute("SELECT 1 FROM listening WHERE time BETWEEN ? AND ? LIMIT 1",
                       (time - STEP, time)).fetchone():
             ships = {i: (lat, lon, speed) for i, lat, lon, speed in db.execute(
                 "SELECT ship_id, lat, lon, speed FROM positions WHERE heard BETWEEN ? AND ?"

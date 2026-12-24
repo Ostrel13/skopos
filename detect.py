@@ -18,6 +18,9 @@ Then it drops one level for each strong innocent explanation:
   - another ship also vanished close by, which suggests the edge of coverage
   - it is a small or service craft, or its type is unknown
 
+It is always Low if the ship came back having kept its speed. It then almost
+certainly just sailed through a gap in coverage.
+
 It rises one level if the ship is on a sanctions list, unless it is Low because
 it may just have been out of range.
 """
@@ -33,6 +36,7 @@ LOOK_BACK = 48 * 3600     # only consider ships last heard within this many seco
 COVER_KM = 15             # how close another ship must be to show receivers work there
 COVER_SHIPS = 3           # how many other ships are needed to show that
 CLUSTER_KM = 30           # another ship vanishing this close suggests a coverage edge
+SAME_SPEED = 0.15         # a ship that comes back within this share of its old speed kept going
 PORT_KM = 60              # mention an oil port if it is this close
 ARRIVAL_KM = 15           # this close, the ship was probably arriving or leaving
 MAX_CHECK_GAP = 120       # longer gaps between checks mean we were not listening
@@ -69,9 +73,10 @@ def move(lat, lon, course, km):
 class Listening:
     """Works out how long we were really listening between two times."""
 
-    def __init__(self, db, since):
+    def __init__(self, db, since, region):
         self.times = [t for (t,) in db.execute(
-            "SELECT time FROM checks WHERE time >= ? ORDER BY time", (since,))]
+            "SELECT time FROM listening WHERE region = ? AND time >= ? ORDER BY time",
+            (region, since))]
         self.totals = [0]
         for a, b in zip(self.times, self.times[1:]):
             self.totals.append(self.totals[-1] + (b - a if b - a <= MAX_CHECK_GAP else 0))
@@ -80,6 +85,10 @@ class Listening:
         first = bisect.bisect_left(self.times, start)
         last = bisect.bisect_right(self.times, end) - 1
         return self.totals[last] - self.totals[first] if last > first else 0
+
+
+def listen_everywhere(db, since):
+    return {region: Listening(db, since, region) for region in ("baltic", "aegean")}
 
 
 def others_heard(db, ship_id, lat, lon, start):
@@ -136,14 +145,14 @@ def detect(db, now):
                 db.execute("UPDATE silences SET back = ?, back_lat = ?, back_lon = ?"
                            " WHERE ship_id = ? AND start = ?", (*back, ship_id, start))
 
-    listening = Listening(db, now - LOOK_BACK)
+    listening = listen_everywhere(db, now - LOOK_BACK)
     quiet = db.execute(
-        "SELECT ship_id, last_heard FROM ships WHERE last_heard BETWEEN ? AND ?",
+        "SELECT ship_id, last_heard, region FROM ships WHERE last_heard BETWEEN ? AND ?",
         (now - LOOK_BACK, now - SILENT_AFTER)).fetchall()
-    for ship_id, start in quiet:
+    for ship_id, start, region in quiet:
         # We must have been listening right through the first hour. Otherwise the
         # ship may just have sailed off while this app was closed.
-        if listening.seconds(start, start + SILENT_AFTER) < SILENT_AFTER * 0.9:
+        if listening[region].seconds(start, start + SILENT_AFTER) < SILENT_AFTER * 0.9:
             continue
         if db.execute("SELECT 1 FROM silences WHERE ship_id = ? AND start = ?",
                       (ship_id, start)).fetchone():
@@ -157,6 +166,15 @@ def detect(db, now):
         with db:
             db.execute("INSERT INTO silences (ship_id, start, lat, lon, speed, course, facts)"
                        " VALUES (?,?,?,?,?,?,?)", (ship_id, start, *last, json.dumps(facts)))
+
+
+def kept_speed(s):
+    """True if a ship that came back had kept roughly the speed it left with."""
+    if not s["back"]:
+        return False
+    km = distance_km(s["lat"], s["lon"], s["back_lat"], s["back_lon"])
+    average = km / 1.852 / ((s["back"] - s["start"]) / 3600)
+    return abs(average - s["speed"]) <= SAME_SPEED * s["speed"]
 
 
 def priority(kind, facts, neighbours, sanctioned):
@@ -204,6 +222,9 @@ def explain(s, kind, facts, listened, neighbours):
         average = km / 1.852 / ((s["back"] - s["start"]) / 3600)
         evidence.append(f"Came back {km:.0f} km away, an average of {average:.1f} knots"
                         " in a straight line.")
+        if kept_speed(s):
+            innocent.insert(0, "It kept its speed the whole time, so it probably just sailed"
+                               " through a gap in coverage.")
     if kind == "Other":
         innocent.append("It isn't listed as a tanker, cargo or passenger ship, and"
                         " small craft don't always have to transmit.")
@@ -223,25 +244,27 @@ def hours(seconds):
 
 def report(db, now, listings):
     """Return everything the page needs, most important first."""
-    listening = Listening(db, now - LOOK_BACK)
+    listening = listen_everywhere(db, now - LOOK_BACK)
     rows = db.execute(
         "SELECT s.ship_id, s.start, s.lat, s.lon, s.speed, s.facts, s.back, s.back_lat,"
-        " s.back_lon, ships.name, ships.kind, ships.imo FROM silences s JOIN ships USING (ship_id)"
+        " s.back_lon, ships.name, ships.kind, ships.imo, ships.region FROM silences s JOIN ships USING (ship_id)"
         " WHERE s.start > ?", (now - LOOK_BACK,)).fetchall()
     names = ("id", "start", "lat", "lon", "speed", "facts", "back", "back_lat", "back_lon",
-             "name", "kind", "imo")
+             "name", "kind", "imo", "region")
     flags = []
     for row in rows:
         neighbours = len({r[0] for r in rows if r[0] != row[0]
                           and distance_km(row[2], row[3], r[2], r[3]) <= CLUSTER_KM})
         s = dict(zip(names, row), now=now)
         facts = json.loads(s.pop("facts"))
-        listened = listening.seconds(s["start"], s["back"] or now)
+        listened = listening[s["region"]].seconds(s["start"], s["back"] or now)
         s["evidence"], s["innocent"] = explain(s, s["kind"], facts, listened, neighbours)
         listing = listings.get(s["imo"])
         if listing:
             s["evidence"].append(sanctions.describe(listing, s["name"]))
         s["priority"] = priority(s["kind"], facts, neighbours, bool(listing and listing["by"]))
+        if kept_speed(s):
+            s["priority"] = "Low"
         silent_for = hours((s["back"] or now) - s["start"])
         flags.append({
             "type": "silence", "key": f"s{s['id']}-{s['start']}", "lat": s["lat"], "lon": s["lon"],
@@ -250,4 +273,4 @@ def report(db, now, listings):
             "label": f"{s['priority']}: {s['name']},"
                      f" {'was silent' if s['back'] else 'silent'} {silent_for}",
             "evidence": s["evidence"], "innocent": s["innocent"]})
-    return {"flags": flags, "listened": hours(listening.totals[-1])}
+    return {"flags": flags, "listened": {region: hours(x.totals[-1]) for region, x in listening.items()}}

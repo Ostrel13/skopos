@@ -1,4 +1,4 @@
-"""Skopos: live map of ships in the Gulf of Finland and northern Baltic, with saved history.
+"""Skopos: live map of ships in the Baltic and the Aegean, with saved history.
 
 Every position is recorded in history.db while the app is running.
 The map itself is page.html. The rules are in their own files:
@@ -9,13 +9,11 @@ vessel.py builds the profile of one ship, and briefing.py the daily report.
 Ship data: Fintraffic / digitraffic.fi, licence CC BY 4.0. No key needed.
 Needs only Python itself, no extra packages.
 """
-import gzip
 import json
 import os
 import sqlite3
 import threading
 import time
-import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,98 +21,59 @@ from urllib.parse import parse_qs, urlparse
 
 import briefing
 import detect
+import feeds
 import identity
 import meet
 import sanctions
 import spoof
 import vessel
 
-API = os.environ.get("AIS_URL", "https://meri.digitraffic.fi/api/ais/v1")
 PORT = int(os.environ.get("PORT", "8000"))
 DB_FILE = os.environ.get("DB_FILE", str(Path(__file__).with_name("history.db")))
 
-POSITIONS_EVERY = 20      # seconds between position updates
-DETAILS_EVERY = 10 * 60   # seconds between name/type updates
-MAX_AGE = 30 * 60         # hide ships not heard from in this many seconds
 SAVE_MOVING = 60          # save a moving ship at most this often (seconds)
 SAVE_STILL = 5 * 60       # save a stopped ship at most this often (seconds)
 DETECT_EVERY = 60         # seconds between searches for silent ships and meetings
 REPLAY_STEP = 5 * 60      # keep one position per ship for each step of the replay
 TRAIL_HOURS = 24          # how much history to draw when a ship is clicked
 
-state = {"status": "Starting", "ships": [], "details": {}, "updated": None, "saved": 0,
-         "listings": {}, "sanctions_problem": None}
+state = {"regions": {feed.name: {"status": "Starting", "ships": [], "updated": None}
+                     for feed in feeds.FEEDS},
+         "saved": 0, "listings": {}, "sanctions_problem": None}
 
-# "checks" records each time we successfully asked for data. Without it, a gap
-# caused by this app being closed would look like a ship going silent.
+# "listening" records each time a region's feed answered. Without it, a gap caused by
+# this app being closed, or by a feed being down, would look like ships going silent.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS positions (
     ship_id INTEGER, heard REAL, lat REAL, lon REAL, speed REAL, course REAL,
     PRIMARY KEY (ship_id, heard)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ships (
     ship_id INTEGER PRIMARY KEY, name TEXT, kind TEXT, destination TEXT, last_heard REAL,
-    imo INTEGER);
-CREATE TABLE IF NOT EXISTS checks (time REAL PRIMARY KEY) WITHOUT ROWID;
+    imo INTEGER, region TEXT DEFAULT 'baltic');
+CREATE TABLE IF NOT EXISTS listening (
+    region TEXT, time REAL, PRIMARY KEY (region, time)) WITHOUT ROWID;
 """
-
-
-def fetch(path):
-    request = urllib.request.Request(API + path, headers={
-        "Accept-Encoding": "gzip",
-        "Digitraffic-User": "Skopos/1.0",
-    })
-    with urllib.request.urlopen(request, timeout=30) as response:
-        body = response.read()
-        if response.headers.get("Content-Encoding") == "gzip":
-            body = gzip.decompress(body)
-    return json.loads(body)
-
-
-def kind(ship_type):
-    """Turn the AIS type number into a word."""
-    names = {6: "Passenger", 7: "Cargo", 8: "Tanker"}
-    return names.get((ship_type or 0) // 10, "Other")
-
-
-def build_ships(positions, details, now):
-    """Join positions with names, dropping ships that are too old."""
-    ships = []
-    for feature in positions["features"]:
-        p = feature["properties"]
-        heard = p["timestampExternal"] / 1000
-        if now - heard > MAX_AGE:
-            continue
-        lon, lat = feature["geometry"]["coordinates"]
-        d = details.get(feature["mmsi"], {})
-        ships.append({
-            "id": feature["mmsi"],
-            "name": (d.get("name") or "").strip() or "Unknown",
-            "kind": kind(d.get("shipType")),
-            "imo": d.get("imo") or 0,
-            "destination": (d.get("destination") or "").strip() or "Not given",
-            "draught": (d.get("draught") or 0) / 10,  # metres, 0 if not given
-            "lat": lat,
-            "lon": lon,
-            # AIS uses 102.3 knots and 360 degrees to mean "not available"
-            "speed": p["sog"] if p["sog"] < 102 else None,
-            "course": p["cog"] if p["cog"] < 360 else None,
-            "heard": heard,
-            **vessel.details(d, p),
-        })
-    return ships
 
 
 def open_db():
     db = sqlite3.connect(DB_FILE, timeout=30)
     db.execute("PRAGMA journal_mode=WAL")
     if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'ships'").fetchone():
-        if "imo" not in [c[1] for c in db.execute("PRAGMA table_info(ships)")]:
+        columns = [c[1] for c in db.execute("PRAGMA table_info(ships)")]
+        if "imo" not in columns:
             db.execute("ALTER TABLE ships ADD COLUMN imo INTEGER")
+        if "region" not in columns:
+            db.execute("ALTER TABLE ships ADD COLUMN region TEXT DEFAULT 'baltic'")
     db.executescript(SCHEMA + detect.SCHEMA + meet.SCHEMA + spoof.SCHEMA + identity.SCHEMA + vessel.SCHEMA)
+    # Earlier versions covered only the Baltic and called this table "checks"
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'checks'").fetchone():
+        with db:
+            db.execute("INSERT OR IGNORE INTO listening SELECT 'baltic', time FROM checks")
+            db.execute("DROP TABLE checks")
     return db
 
 
-def save(db, ships, last_saved, now):
+def save(db, region, ships, last_saved, now):
     """Save new positions, skipping ones too close in time to the last saved."""
     rows = []
     for s in ships:
@@ -123,13 +82,13 @@ def save(db, ships, last_saved, now):
             rows.append((s["id"], s["heard"], s["lat"], s["lon"], s["speed"], s["course"]))
     with db:
         db.executemany("INSERT OR IGNORE INTO positions VALUES (?,?,?,?,?,?)", rows)
-        db.executemany("INSERT OR REPLACE INTO ships (ship_id, name, kind, destination, last_heard, imo)"
-                       " VALUES (?,?,?,?,?,?)", [
-            (s["id"], s["name"], s["kind"], s["destination"], s["heard"], s["imo"])
+        db.executemany("INSERT OR REPLACE INTO ships (ship_id, name, kind, destination, last_heard, imo, region)"
+                       " VALUES (?,?,?,?,?,?,?)", [
+            (s["id"], s["name"], s["kind"], s["destination"], s["heard"], s["imo"], region)
             for s in ships])
         # If the feed is stuck on old data, we are not really listening
-        if any(now - s["heard"] < 180 for s in ships):
-            db.execute("INSERT OR IGNORE INTO checks VALUES (?)", (now,))
+        if any(now - s["heard"] < 300 for s in ships):
+            db.execute("INSERT OR IGNORE INTO listening VALUES (?,?)", (region, now))
     last_saved.update((row[0], row[1]) for row in rows)
     return len(rows)
 
@@ -148,9 +107,11 @@ def find_flags(db, now):
 def get_flags(db):
     flags, listened = find_flags(db, time.time())
     listings = state["listings"]
-    seen = [i for (i,) in db.execute("SELECT DISTINCT imo FROM ships WHERE imo > 0")]
+    seen = db.execute("SELECT DISTINCT imo, region FROM ships WHERE imo > 0").fetchall()
     return {"flags": flags, "listened": listened,
-            "sanctioned_seen": sum(1 for i in seen if i in listings and listings[i]["by"]),
+            "sanctioned_seen": {name: sum(1 for i, region in seen if region == name
+                                         and i in listings and listings[i]["by"])
+                               for name in state["regions"]},
             "sanctions_problem": state["sanctions_problem"]}
 
 
@@ -215,52 +176,65 @@ def update_sanctions():
         time.sleep(sanctions.RETRY)
 
 
-def fill_numbers(db, details):
+def fill_numbers(db, ships):
     """Add missing IMO numbers, so ships that vanished early can still be matched."""
-    missing = db.execute("SELECT ship_id FROM ships WHERE imo IS NULL").fetchall()
+    missing = {i for (i,) in db.execute("SELECT ship_id FROM ships WHERE imo IS NULL")}
     with db:
         db.executemany("UPDATE ships SET imo = ? WHERE ship_id = ?", [
-            (details[i].get("imo") or 0, i) for (i,) in missing if i in details])
+            (s["imo"], s["id"]) for s in ships if s["id"] in missing])
 
 
 def update_forever():
     db = open_db()
-    last_saved = dict(db.execute("SELECT ship_id, MAX(heard) FROM positions GROUP BY ship_id"))
-    draughts = dict(db.execute("SELECT ship_id, draught FROM draughts ORDER BY time"))
-    destinations = dict(db.execute("SELECT ship_id, destination FROM destinations ORDER BY time"))
-    names = {i: (name, imo) for i, name, imo in db.execute(
-        "SELECT ship_id, name, imo FROM identities ORDER BY time")}
+    memory = {
+        "saved": dict(db.execute("SELECT ship_id, MAX(heard) FROM positions GROUP BY ship_id")),
+        "draughts": dict(db.execute("SELECT ship_id, draught FROM draughts ORDER BY time")),
+        "destinations": dict(db.execute("SELECT ship_id, destination FROM destinations ORDER BY time")),
+        "names": {i: (name, imo) for i, name, imo in db.execute(
+            "SELECT ship_id, name, imo FROM identities ORDER BY time")},
+    }
     state["saved"] = db.execute("SELECT COUNT(*) FROM positions").fetchone()[0]
-    details_at = None
+    due = {feed.name: 0 for feed in feeds.FEEDS}
     detected_at = 0
     while True:
-        try:
-            if details_at is None or time.time() - details_at > DETAILS_EVERY:
-                state["details"] = {v["mmsi"]: v for v in fetch("/vessels")}
-                fill_numbers(db, state["details"])
-                details_at = time.time()
-            positions = fetch("/locations")
-            now = time.time()
-            state["ships"] = build_ships(positions, state["details"], now)
-            state["updated"] = now
-            state["saved"] += save(db, state["ships"], last_saved, now)
-            meet.save_draughts(db, state["ships"], draughts, now)
-            vessel.save_destinations(db, state["ships"], destinations, now)
-            identity.save(db, state["ships"], names, now)
-            if now - detected_at > DETECT_EVERY:
-                detect.detect(db, now)
-                meet.detect(db, now, state["listings"])
-                spoof.detect(db, now)
-                detected_at = now
-                path = briefing.due(now)
-                if path and state["listings"]:
-                    briefing.write(path, get_briefing(db))
-                    print(f"Wrote today's briefing: {path}")
-            state["status"] = "Connected"
-        except Exception as error:
-            state["status"] = f"Problem: {error}, retrying"
-            print(state["status"])
-        time.sleep(POSITIONS_EVERY)
+        for feed in feeds.FEEDS:
+            if time.time() >= due[feed.name]:
+                due[feed.name] = time.time() + feed.every
+                update_region(db, feed, memory)
+        if time.time() - detected_at > DETECT_EVERY:
+            detected_at = time.time()
+            try:
+                look_for_events(db, detected_at)
+            except Exception as error:
+                print(f"Problem while looking for events: {error}")
+        time.sleep(5)
+
+
+def update_region(db, feed, memory):
+    """Fetch one region. A problem in one region doesn't stop the others."""
+    region = state["regions"][feed.name]
+    try:
+        ships = feed.get_ships()
+        now = time.time()
+        fill_numbers(db, ships)
+        state["saved"] += save(db, feed.name, ships, memory["saved"], now)
+        meet.save_draughts(db, ships, memory["draughts"], now)
+        vessel.save_destinations(db, ships, memory["destinations"], now)
+        identity.save(db, ships, memory["names"], now)
+        region.update(ships=ships, updated=now, status="Connected")
+    except Exception as error:
+        region["status"] = f"Problem: {error}, retrying"
+        print(f"{feed.name}: {region['status']}")
+
+
+def look_for_events(db, now):
+    detect.detect(db, now)
+    meet.detect(db, now, state["listings"])
+    spoof.detect(db, now)
+    path = briefing.due(now)
+    if path and state["listings"]:
+        briefing.write(path, get_briefing(db))
+        print(f"Wrote today's briefing: {path}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -272,10 +246,11 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             ships = [{**with_listing(s), "flag": identity.flag(s["id"]),
                       "age": max(0, round(now - s["heard"]))}
-                     for s in state["ships"]]
-            updated = round(now - state["updated"]) if state["updated"] else None
-            self.reply({"status": state["status"], "ships": ships,
-                        "updated": updated, "saved": state["saved"]})
+                     for region in state["regions"].values() for s in region["ships"]]
+            regions = {name: {"status": r["status"],
+                              "updated": round(now - r["updated"]) if r["updated"] else None}
+                       for name, r in state["regions"].items()}
+            self.reply({"regions": regions, "ships": ships, "saved": state["saved"]})
         elif url.path in ("/trail", "/vessel"):
             ship_id = parse_qs(url.query).get("id", [""])[0]
             if ship_id.isdigit() and len(ship_id) <= 10:

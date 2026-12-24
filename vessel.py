@@ -29,6 +29,8 @@ FAMILIES = {4: "High-speed craft", 6: "Passenger ship", 7: "Cargo ship", 8: "Tan
 
 # UN port codes and spellings seen in the feed
 PORTS = {
+    "Piraeus": "GRPIR PIRAEUS", "Istanbul": "TRIST ISTANBUL", "Izmir": "TRIZM IZMIR",
+    "Novorossiysk": "RUNVS NOVOROSSIYSK", "Aliaga": "TRALI ALIAGA",
     "Ust-Luga": "RUULU RUUST USTLUGA ULU", "St Petersburg": "RULED LED STPETERSBURG SAINTPETERSBURG SPB",
     "Primorsk": "RUPRI PRIMORSK", "Vysotsk": "RUVYS VYSOTSK", "Vyborg": "RUVYB VYBORG",
     "Kaliningrad": "RUKGD KALININGRAD", "Helsinki": "FIHEL HELSINKI", "Turku": "FITKU TURKU",

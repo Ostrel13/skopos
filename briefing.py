@@ -12,6 +12,8 @@ import detect
 FOLDER = Path(__file__).with_name("briefings")
 HOUR = 7                  # write the morning briefing at the first chance after this hour
 DAY = 24 * 3600
+SHOW_LOW = 8              # low priority events listed in full for each type
+REGIONS = {"baltic": "Baltic", "aegean": "Aegean and Istanbul"}
 SECTIONS = [("jump", "Impossible positions"), ("meeting", "Met at sea"),
             ("silence", "Went silent"), ("identity", "New names and flags")]
 
@@ -39,17 +41,17 @@ def build(db, now, listings, flags):
     """Return the briefing as a web page."""
     since = now - DAY
     flags = [f for f in flags if f["time"] >= since]
-    listened = detect.Listening(db, since).totals[-1]
+    listened = {region: x.totals[-1] for region, x in detect.listen_everywhere(db, since).items()}
     heard = db.execute("SELECT COUNT(*) FROM ships WHERE last_heard >= ?", (since,)).fetchone()[0]
     ships = [row for row in db.execute(
-        "SELECT ship_id, name, kind, destination, last_heard, imo FROM ships"
+        "SELECT ship_id, name, kind, destination, last_heard, imo, region FROM ships"
         " WHERE last_heard >= ? ORDER BY name", (since,)) if row[5] in listings]
     listed = [row for row in ships if listings[row[5]]["by"]]
     ukraine = [row for row in ships if not listings[row[5]]["by"]]
-    first_check = db.execute("SELECT MIN(time) FROM checks").fetchone()[0] or now
+    first_check = db.execute("SELECT MIN(time) FROM listening").fetchone()[0] or now
     top = [f for f in flags if f["priority"] != "Low"]
 
-    out = [f"<h1>Skopos: Baltic shipping briefing</h1><p class='when'>24 hours to {clock(now)}, local time</p>"]
+    out = [f"<h1>Skopos: shipping briefing</h1><p class='when'>24 hours to {clock(now)}, local time</p>"]
     lead = (f"We heard {plural(heard, 'ship')}, including"
             f" {plural(len(listed), 'ship')} on government sanctions lists. ")
     lead += (f"{plural(len(top), 'event')} deserve{'s' if len(top) == 1 else ''} a closer look."
@@ -60,9 +62,9 @@ def build(db, now, listings, flags):
         out.append("<h2>Look at these first</h2>" + "".join(article(f) for f in top))
     out.append("<h2>Sanctioned ships</h2>")
     if listed:
-        out.append("<div class='wide'><table><tr><th>Ship</th><th>Type</th><th>Sanctioned by</th>"
+        out.append("<div class='wide'><table><tr><th>Ship</th><th>Region</th><th>Type</th><th>Sanctioned by</th>"
                    "<th>Stated destination</th><th>Last heard</th></tr>")
-        for ship_id, name, kind, destination, last, imo in listed:
+        for ship_id, name, kind, destination, last, imo, region in listed:
             first = db.execute("SELECT MIN(heard) FROM positions WHERE ship_id = ?",
                                (ship_id,)).fetchone()[0]
             # "New" only means something once we have more than a day of history
@@ -70,7 +72,7 @@ def build(db, now, listings, flags):
             old = [n for n in listings[imo]["names"] if n != name.upper()]
             also = f"<br>also listed as {escape(', '.join(old))}" if old else ""
             out.append(f"<tr><td><a href='{escape(listings[imo]['url'], quote=True)}'>{escape(name)}</a>"
-                       f"{new}{also}</td><td>{kind}</td><td>{', '.join(listings[imo]['by'])}</td>"
+                       f"{new}{also}</td><td>{REGIONS[region]}</td><td>{kind}</td><td>{', '.join(listings[imo]['by'])}</td>"
                        f"<td>{escape(destination)}</td><td>{clock(last)}</td></tr>")
         out.append("</table></div>")
     else:
@@ -83,18 +85,22 @@ def build(db, now, listings, flags):
         total = sum(f["type"] == kind for f in flags)
         if rest:
             out.append(f"<h2>{title}: low priority</h2><ul>"
-                       + "".join(one_line(f) for f in rest) + "</ul>")
+                       + "".join(one_line(f) for f in rest[:SHOW_LOW]) + "</ul>")
+            if len(rest) > SHOW_LOW:
+                out.append(f"<p>And {len(rest) - SHOW_LOW} more like these. Skopos lists them all.</p>")
         elif not total:
             out.append(f"<h2>{title}</h2><p>None.</p>")
 
     out.append("<h2>What this briefing can't tell you</h2><ul class='limits'>"
-               f"<li>We were listening for {detect.hours(listened)} of the last 24 hours."
-               " Anything outside that time is missing.</li>"
-               "<li>Coverage comes from Finnish shore stations and thins out at the edges.</li>"
+               f"<li>In the last 24 hours we listened to the Baltic for {detect.hours(listened['baltic'])}"
+               f" and the Aegean for {detect.hours(listened['aegean'])}. Anything else is missing.</li>"
+               "<li>Baltic coverage comes from Finnish shore stations and thins out at the edges."
+               " Aegean coverage is good around Piraeus and Istanbul, but has large gaps.</li>"
                "<li>A flag is a question to look into, not proof. Being on a sanctions list does"
                " not make every voyage illegal.</li>"
                "<li>Ships type in their own name, IMO number and destination.</li>"
-               "<li>Sources: Fintraffic / digitraffic.fi (CC BY 4.0) and OpenSanctions"
+               "<li>Sources: Fintraffic / digitraffic.fi (CC BY 4.0), Open Waters AIS and"
+               " AISHub contributors, and OpenSanctions"
                " (CC BY-NC 4.0).</li></ul>")
     return ("<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
