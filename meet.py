@@ -15,7 +15,14 @@ so again a flag is a question, not an accusation. The rule, in full:
 It rises one level for each of these: either ship is on a sanctions list, a
 ship's reported depth in the water (draught) changed, which suggests cargo
 moved, or a ship also went silent around that time.
+
+It drops one level in a busy anchorage: BUSY_SHIPS or more others stopped within
+BUSY_KM. Neighbours there often lie within MEET_KM of each other.
+
+A wider limit was tried on real data: 500 m added 26 pairs in one day, nearly all
+of them ships at anchor 400 to 500 m apart.
 """
+import math
 import statistics
 from collections import defaultdict
 
@@ -31,6 +38,8 @@ STEP = 5 * 60             # how often we compare positions
 RECENT = 15 * 60          # ignore positions older than this
 FORGET = 6 * 3600         # a pair not seen together for this long has parted
 DRAUGHT_WAIT = 24 * 3600  # crews often update the draught late
+BUSY_KM = 5
+BUSY_SHIPS = 10
 DRAUGHT_M = 0.3           # smaller changes are ignored
 
 SCHEMA = """
@@ -116,6 +125,17 @@ def drift(points):
     return away[int(len(away) * 0.9)] * 2
 
 
+def others_stopped(db, pair, lat, lon, last):
+    """Count other ships that lay stopped nearby in the last hour of a meeting."""
+    dlat = BUSY_KM / 111.2
+    dlon = dlat / math.cos(math.radians(lat))
+    return len({i for i, a, b in db.execute(
+        "SELECT ship_id, lat, lon FROM positions WHERE heard BETWEEN ? AND ? AND speed < 1"
+        " AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+        (last - 3600, last, lat - dlat, lat + dlat, lon - dlon, lon + dlon))
+        if i not in pair and distance_km(lat, lon, a, b) <= BUSY_KM})
+
+
 def report(db, now, listings):
     flags = []
     names = {i: rest for i, *rest in db.execute("SELECT ship_id, name, kind, imo FROM ships")}
@@ -157,10 +177,14 @@ def report(db, now, listings):
             innocent.append("Neither ship is a tanker, so this isn't an oil transfer.")
         innocent.append("Waiting at anchor unusually close together.")
         lat, lon = tracks[0][-1]
+        crowd = others_stopped(db, (a, b), lat, lon, last)
+        if crowd >= BUSY_SHIPS:
+            level = min(level, 3) - 1
+            innocent.insert(0, f"Busy anchorage: {crowd} other ships were also stopped within {BUSY_KM} km.")
         title = f"{names[a][0]} + {names[b][0]}"
-        priority = ("Low", "Medium", "High")[min(level, 2)]
+        priority = ("Low", "Medium", "High")[max(0, min(level, 2))]
         flags.append({
-            "type": "meeting", "key": f"m{a}-{b}-{start}", "lat": lat, "lon": lon,
+            "type": "meeting", "key": f"m{a}-{b}-{start}", "ids": [a, b], "lat": lat, "lon": lon,
             "time": start, "priority": priority, "title": f"{title} ({kinds[0]}, {kinds[1]})",
             "status": "They have parted." if ended else "Still together when last seen.",
             "label": f"{priority}: {title}, {hours(together)}",

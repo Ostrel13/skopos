@@ -4,6 +4,7 @@ Every sentence is built from saved data by fixed rules. No AI writes any of it,
 so each claim can be traced back to the database.
 """
 import time
+from collections import Counter
 from html import escape
 from pathlib import Path
 
@@ -15,7 +16,7 @@ DAY = 24 * 3600
 SHOW_LOW = 8              # low priority events listed in full for each type
 REGIONS = {"baltic": "Baltic", "aegean": "Aegean and Istanbul"}
 SECTIONS = [("jump", "Impossible positions"), ("meeting", "Met at sea"),
-            ("silence", "Went silent"), ("identity", "New names and flags")]
+            ("silence", "Went silent"), ("pipeline", "Slowed near a pipeline"), ("identity", "New names and flags")]
 
 STYLE = """
 body { font: 16px/1.55 system-ui, sans-serif; color: #10202e; max-width: 760px; margin: 40px auto; padding: 0 20px; }
@@ -49,7 +50,8 @@ def build(db, now, listings, flags):
     listed = [row for row in ships if listings[row[5]]["by"]]
     ukraine = [row for row in ships if not listings[row[5]]["by"]]
     first_check = db.execute("SELECT MIN(time) FROM listening").fetchone()[0] or now
-    top = [f for f in flags if f["priority"] != "Low"]
+    top = [f for f in flags if f["priority"] != "Low"
+           and (f.get("verdict") or {}).get("verdict") != "explained"]
 
     out = [f"<h1>Skopos: shipping briefing</h1><p class='when'>24 hours to {clock(now)}, local time</p>"]
     lead = (f"We heard {plural(heard, 'ship')}, including"
@@ -81,7 +83,9 @@ def build(db, now, listings, flags):
         out.append(f"<p>Named by Ukraine only: {escape(', '.join(row[1] for row in ukraine))}.</p>")
 
     for kind, title in SECTIONS:
-        rest = [f for f in flags if f["type"] == kind and f["priority"] == "Low"]
+        low = [f for f in flags if f["type"] == kind and f["priority"] == "Low"]
+        rest = [f for f in low if not f.get("aside")]
+        aside = [f["aside"] for f in low if f.get("aside")]
         total = sum(f["type"] == kind for f in flags)
         if rest:
             out.append(f"<h2>{title}: low priority</h2><ul>"
@@ -90,6 +94,12 @@ def build(db, now, listings, flags):
                 out.append(f"<p>And {len(rest) - SHOW_LOW} more like these. Skopos lists them all.</p>")
         elif not total:
             out.append(f"<h2>{title}</h2><p>None.</p>")
+        if aside:
+            if not rest:
+                out.append(f"<h2>{title}: low priority</h2>")
+            reasons = "; ".join(f"{reason.lower()}, {count}" for reason, count in Counter(aside).most_common())
+            out.append(f"<p>Set aside, because they say more about our reception than about the ship:"
+                       f" {len(aside)} ({escape(reasons)}).</p>")
 
     out.append("<h2>What this briefing can't tell you</h2><ul class='limits'>"
                f"<li>In the last 24 hours we listened to the Baltic for {detect.hours(listened['baltic'])}"
@@ -100,8 +110,8 @@ def build(db, now, listings, flags):
                " not make every voyage illegal.</li>"
                "<li>Ships type in their own name, IMO number and destination.</li>"
                "<li>Sources: Fintraffic / digitraffic.fi (CC BY 4.0), Open Waters AIS and"
-               " AISHub contributors, and OpenSanctions"
-               " (CC BY-NC 4.0).</li></ul>")
+               " AISHub contributors, OpenSanctions (CC BY-NC 4.0), and for pipelines"
+               " EMODnet Human Activities, Cogea Srl (CC BY 4.0).</li></ul>")
     return ("<!doctype html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'>"
             f"<title>Skopos briefing, {clock(now)}</title><style>{STYLE}</style></head><body>"

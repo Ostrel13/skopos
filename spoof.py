@@ -3,8 +3,8 @@
 The rule, in full:
 
   Flagged   if a ship's position moves JUMP_KM or more between two signals at an
-            average of more than MAX_SPEED knots. Jumps less than an hour apart
-            count as one event. Rescue aircraft are skipped.
+            average of more than MAX_SPEED knots. One ship's jumps count as one
+            event until EPISODE passes without another. Rescue aircraft are skipped.
   Medium    if it is a tanker.
   Low       otherwise.
 
@@ -15,10 +15,21 @@ likely a victim than a cheat.
 
 If SPOT_SHIPS or more ships land on the same false spot, they become one Medium
 alert instead. No ship is singled out, but the interference is worth a look.
+A ship that jumps away from a known false spot is only getting its real position
+back, so that is not a second alert.
 
-Two ideas were tried on real data and left out: comparing reported speed with
-actual movement flagged mostly ferries and pilot boats, and very straight tracks
-are normal for a ship on autopilot.
+A shared spot counts as known to be false only if few other ships sail there
+normally (see false_spots). Other rules use it to ignore positions there.
+
+False speed is a second sign: a tanker or cargo ship that stays within STILL_KM
+for STILL_FOR or more, yet at least FALSE_READINGS times in that spell reports
+FALSE_SPEED or more. Its GPS is probably being disturbed. That says something about
+the place and not the ship, so it goes on the GPS interference map and is not an alert.
+
+Ideas tried on real data and left out: comparing speed with movement for every
+kind of ship flagged mostly ferries and pilot boats; very straight tracks are
+normal for a ship on autopilot; and ignoring jumps that run exactly north-south or
+east-west threw away 9 real jumps to catch 2 glitches.
 """
 import math
 import statistics
@@ -29,6 +40,11 @@ from detect import LOOK_BACK, distance_km, is_aircraft
 JUMP_KM = 5
 MAX_SPEED = 60            # knots; faster than any ferry in the area
 SAME_EVENT = 3600         # seconds
+EPISODE = 6 * 3600        # a ship's jumps closer together than this are one event
+STILL_KM = 0.5
+STILL_FOR = 2 * 3600
+FALSE_SPEED = 5           # knots
+FALSE_READINGS = 5
 AREA_KM = 50              # other ships jumping this close suggest interference
 SPOT_KM = 3               # false positions this close count as the same spot
 SPOT_SHIPS = 3            # how many ships must land there to show coordinated interference
@@ -69,7 +85,7 @@ def find_events(db, since):
     events = []
     for jump in db.execute("SELECT ship_id, heard, from_time, from_lat, from_lon, lat, lon, km,"
                            " knots FROM jumps WHERE heard > ? ORDER BY ship_id, heard", (since,)):
-        if events and events[-1][-1][0] == jump[0] and jump[1] - events[-1][-1][1] < SAME_EVENT:
+        if events and events[-1][-1][0] == jump[0] and jump[1] - events[-1][-1][1] < EPISODE:
             events[-1].append(jump)
         else:
             events.append([jump])
@@ -109,6 +125,49 @@ def find_shared_spots(events):
             groups.append((spot, group))
             used.update(id(e) for e in group)
     return groups, [e for e in events if id(e) not in used]
+
+
+def near_any(lat, lon, spots):
+    return any(distance_km(lat, lon, *spot) <= SPOT_KM for spot in spots)
+
+
+def visitors(db, spot, since):
+    """Return {ship: highest speed it reported} for ships that gave a position at this spot."""
+    dlat = SPOT_KM / 111.2
+    dlon = dlat / math.cos(math.radians(spot[0]))
+    top = {}
+    for ship_id, lat, lon, speed in db.execute(
+            "SELECT ship_id, lat, lon, speed FROM positions WHERE heard > ?"
+            " AND lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?",
+            (since, spot[0] - dlat, spot[0] + dlat, spot[1] - dlon, spot[1] + dlon)):
+        if distance_km(*spot, lat, lon) <= SPOT_KM:
+            top[ship_id] = max(top.get(ship_id, 0), speed or 0)
+    return top
+
+
+def false_spots(db, now, look_back=LOOK_BACK):
+    """Shared spots that can't be real: hardly any ship is there except those moved to it."""
+    spots, _ = find_shared_spots(drop_returns(db, find_events(db, now - look_back)))
+    known = []
+    for spot, group in spots:
+        moved = {event[0][0] for event in group}
+        # A ship that got there without a measurable jump gives itself away by an impossible speed
+        others = [i for i, top in visitors(db, spot, now - look_back).items()
+                  if i not in moved and top <= MAX_SPEED]
+        if len(others) < len(moved) / 2:
+            known.append(spot)
+    return known
+
+
+def drop_recoveries(events, spots):
+    """Remove jumps that start at a known false spot: the ship is getting its real position back."""
+    kept = []
+    for event in events:
+        while event and near_any(*event[0][3:5], spots):
+            event = event[1:]
+        if event:
+            kept.append(event)
+    return kept
 
 
 def report_spot(db, spot, group, listings, now):
@@ -161,9 +220,49 @@ def find_circle(points):
     return (radius, len(points)) if len(sides) == 4 else None
 
 
-def report(db, now, listings, look_back=LOOK_BACK):
+def find_false_speeds(db, since):
+    """Ships that stayed put while reporting speed. Returns (ship, start, end, lat, lon, readings, top)."""
+    found, spell = [], []
+
+    def finish():
+        fast = [p for p in spell if FALSE_SPEED <= p[4] <= MAX_SPEED]
+        if len(fast) >= FALSE_READINGS and spell[-1][1] - spell[0][1] >= STILL_FOR:
+            found.append((spell[0][0], fast[0][1], fast[-1][1], *spell[0][2:4], len(fast), max(p[4] for p in fast)))
+
+    for point in db.execute(
+            "SELECT ship_id, heard, lat, lon, speed FROM positions JOIN ships USING (ship_id)"
+            " WHERE heard > ? AND speed IS NOT NULL AND kind IN ('Tanker', 'Cargo') ORDER BY ship_id, heard", (since,)):
+        if spell and (point[0] != spell[0][0] or distance_km(*spell[0][2:4], *point[2:4]) > STILL_KM):
+            finish()
+            spell = []
+        spell.append(point)
+    if spell:
+        finish()
+    return found
+
+
+def interference(db, now, days=7):
+    """Where ships really were when their positions went wrong, and where they seemed to be."""
+    result = []
+    look_back = days * 24 * 3600
+    events = drop_returns(db, find_events(db, now - look_back))
+    for event in drop_recoveries(events, false_spots(db, now, look_back)):
+        ship_id, first = event[0][:2]
+        name = db.execute("SELECT name FROM ships WHERE ship_id = ?", (ship_id,)).fetchone()[0]
+        result.append({"name": name, "time": first, "from": event[0][3:5],
+                       "to": [jump[5:7] for jump in event if not is_return(db, jump)]})
+    names = dict(db.execute("SELECT ship_id, name FROM ships"))
+    result += [{"name": names[ship_id], "time": start, "from": (lat, lon), "to": []}
+               for ship_id, start, _, lat, lon, *_ in find_false_speeds(db, now - look_back)]
+    return result
+
+
+def report(db, now, listings, look_back=LOOK_BACK, known=None):
+    """known: the result of false_spots, if we already have it."""
     events = drop_returns(db, find_events(db, now - look_back))
     spots, single = find_shared_spots(events)
+    known = false_spots(db, now, look_back) if known is None else known
+    single = drop_recoveries(single, known)
     flags = [report_spot(db, spot, group, listings, now) for spot, group in spots]
     for event in single:
         ship_id, first, start, lat, lon = event[0][:5]

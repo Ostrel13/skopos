@@ -3,8 +3,9 @@
 Every position is recorded in history.db while the app is running.
 The map itself is page.html. The rules are in their own files:
 detect.py (silences), meet.py (meetings), spoof.py (impossible positions),
-identity.py (new names and flags), sanctions.py (sanctions lists).
-vessel.py builds the profile of one ship, and briefing.py the daily report.
+identity.py (new names and flags), pipelines.py (slowing near pipelines), combine.py (several signs at once), coverage.py (where we can hear), sanctions.py (sanctions lists).
+vessel.py builds the profile of one ship, briefing.py the daily report, and
+casefile.py a printable report. verdicts.py keeps score of how the rules are doing.
 
 Ship data: Fintraffic / digitraffic.fi, licence CC BY 4.0. No key needed.
 Needs only Python itself, no extra packages.
@@ -20,12 +21,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import briefing
+import casefile
+import combine
+import coverage
 import detect
 import feeds
 import identity
 import meet
+import pipelines
 import sanctions
 import spoof
+import verdicts
 import vessel
 
 PORT = int(os.environ.get("PORT", "8000"))
@@ -34,12 +40,13 @@ DB_FILE = os.environ.get("DB_FILE", str(Path(__file__).with_name("history.db")))
 SAVE_MOVING = 60          # save a moving ship at most this often (seconds)
 SAVE_STILL = 5 * 60       # save a stopped ship at most this often (seconds)
 DETECT_EVERY = 60         # seconds between searches for silent ships and meetings
+COVERAGE_EVERY = 10 * 60  # seconds between updates of the coverage map
 REPLAY_STEP = 5 * 60      # keep one position per ship for each step of the replay
 TRAIL_HOURS = 24          # how much history to draw when a ship is clicked
 
 state = {"regions": {feed.name: {"status": "Starting", "ships": [], "updated": None}
                      for feed in feeds.FEEDS},
-         "saved": 0, "listings": {}, "sanctions_problem": None}
+         "saved": 0, "coverage": {}, "traffic": {}, "spots": [], "pipes": [], "slowed": [], "listings": {}, "sanctions_problem": None}
 
 # "listening" records each time a region's feed answered. Without it, a gap caused by
 # this app being closed, or by a feed being down, would look like ships going silent.
@@ -64,7 +71,8 @@ def open_db():
             db.execute("ALTER TABLE ships ADD COLUMN imo INTEGER")
         if "region" not in columns:
             db.execute("ALTER TABLE ships ADD COLUMN region TEXT DEFAULT 'baltic'")
-    db.executescript(SCHEMA + detect.SCHEMA + meet.SCHEMA + spoof.SCHEMA + identity.SCHEMA + vessel.SCHEMA)
+    db.executescript(SCHEMA + detect.SCHEMA + meet.SCHEMA + spoof.SCHEMA + identity.SCHEMA + vessel.SCHEMA
+                     + verdicts.SCHEMA)
     # Earlier versions covered only the Baltic and called this table "checks"
     if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'checks'").fetchone():
         with db:
@@ -93,13 +101,28 @@ def save(db, region, ships, last_saved, now):
     return len(rows)
 
 
+def newest_code():
+    """When the program files last changed, to notice an update while we are running."""
+    return max(file.stat().st_mtime for file in Path(__file__).parent.glob("*.py"))
+
+
+CODE_AT_START = newest_code()
+
+
 def find_flags(db, now):
     """Run every report and return all flags, most important first."""
     listings = state["listings"]
-    silences = detect.report(db, now, listings)
+    spots = state["spots"]
+    silences = detect.report(db, now, listings, state["coverage"], state["traffic"], spots)
     flags = (silences["flags"] + meet.report(db, now, listings)
-             + spoof.report(db, now, listings) + identity.report(db, now, listings))
-    order = {"High": 0, "Medium": 1, "Low": 2}
+             + spoof.report(db, now, listings, known=spots) + identity.report(db, now, listings)
+             + [dict(f) for f in state["slowed"]])
+    names = {i: rest for i, *rest in db.execute("SELECT ship_id, name, kind FROM ships")}
+    verdicts.attach(db, flags)
+    critical = combine.find_critical(flags, names)
+    verdicts.attach(db, critical)
+    flags += critical
+    order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
     flags.sort(key=lambda f: (order[f["priority"]], -f["time"]))
     return flags, silences["listened"]
 
@@ -108,7 +131,8 @@ def get_flags(db):
     flags, listened = find_flags(db, time.time())
     listings = state["listings"]
     seen = db.execute("SELECT DISTINCT imo, region FROM ships WHERE imo > 0").fetchall()
-    return {"flags": flags, "listened": listened,
+    return {"flags": flags, "listened": listened, "record": verdicts.record(db),
+            "restart": newest_code() > CODE_AT_START,
             "sanctioned_seen": {name: sum(1 for i, region in seen if region == name
                                          and i in listings and listings[i]["by"])
                                for name in state["regions"]},
@@ -122,6 +146,16 @@ def get_briefing(db):
 
 def get_vessel(db, ship_id):
     return vessel.profile(db, ship_id, time.time())
+
+
+def get_case(db, ship_id):
+    now = time.time()
+    ship = next((s for r in state["regions"].values() for s in r["ships"] if s["id"] == ship_id), None)
+    return casefile.build(db, now, ship_id, ship, state["listings"], find_flags(db, now)[0])
+
+
+def get_interference(db):
+    return spoof.interference(db, time.time())
 
 
 def get_watchlist(db):
@@ -176,6 +210,19 @@ def update_sanctions():
         time.sleep(sanctions.RETRY)
 
 
+def update_pipelines():
+    """Load the pipelines, and fetch them again once a month."""
+    while True:
+        try:
+            problem = pipelines.refresh()
+            state["pipes"] = pipelines.load()
+            if problem:
+                print(problem)
+        except Exception as error:
+            print(f"Problem with the pipelines: {error}")
+        time.sleep(3600)
+
+
 def fill_numbers(db, ships):
     """Add missing IMO numbers, so ships that vanished early can still be matched."""
     missing = {i for (i,) in db.execute("SELECT ship_id FROM ships WHERE imo IS NULL")}
@@ -195,12 +242,19 @@ def update_forever():
     }
     state["saved"] = db.execute("SELECT COUNT(*) FROM positions").fetchone()[0]
     due = {feed.name: 0 for feed in feeds.FEEDS}
-    detected_at = 0
+    detected_at = covered_at = 0
     while True:
         for feed in feeds.FEEDS:
             if time.time() >= due[feed.name]:
                 due[feed.name] = time.time() + feed.every
                 update_region(db, feed, memory)
+        if time.time() - covered_at > COVERAGE_EVERY:
+            covered_at = time.time()
+            try:
+                state["coverage"] = coverage.measure(db, covered_at)
+                state["traffic"] = detect.count_traffic(db, covered_at)
+            except Exception as error:
+                print(f"Problem while mapping coverage: {error}")
         if time.time() - detected_at > DETECT_EVERY:
             detected_at = time.time()
             try:
@@ -231,6 +285,8 @@ def look_for_events(db, now):
     detect.detect(db, now)
     meet.detect(db, now, state["listings"])
     spoof.detect(db, now)
+    state["spots"] = spoof.false_spots(db, now)
+    state["slowed"] = pipelines.report(db, now, state["listings"], state["pipes"], state["spots"])
     path = briefing.due(now)
     if path and state["listings"]:
         briefing.write(path, get_briefing(db))
@@ -262,6 +318,19 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(self.ask(get_flags))
         elif url.path == "/watchlist":
             self.reply(self.ask(get_watchlist))
+        elif url.path == "/case":
+            ship_id = parse_qs(url.query).get("id", [""])[0]
+            page = self.ask(get_case, int(ship_id)) if ship_id.isdigit() and len(ship_id) <= 10 else None
+            if page:
+                self.reply(page, "text/html")
+            else:
+                self.send_error(404)
+        elif url.path == "/interference":
+            self.reply(self.ask(get_interference))
+        elif url.path == "/pipelines":
+            self.reply(state["pipes"])
+        elif url.path == "/coverage":
+            self.reply(coverage.summarise(state["coverage"]))
         elif url.path == "/replay":
             self.reply(self.ask(get_replay))
         elif url.path == "/briefing":
@@ -270,14 +339,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        """Add or remove a ship on the watchlist. Only our own page may do this."""
+        """Save a change to the watchlist or a verdict. Only our own page may do this."""
         size = self.headers.get("Content-Length", "")
-        if (self.path != "/watchlist" or self.headers.get("Content-Type") != "application/json"
+        if (self.path not in ("/watchlist", "/verdict") or self.headers.get("Content-Type") != "application/json"
                 or not size.isdigit() or int(size) > 10000):
             self.send_error(400)
             return
         try:
             data = json.loads(self.rfile.read(int(size)))
+            if self.path == "/verdict":
+                self.ask(verdicts.save, str(data["key"]), str(data["type"]), str(data["name"]),
+                         str(data["priority"]), str(data["verdict"]), str(data["reason"]),
+                         data["random"], time.time())
+                self.reply({"ok": True})
+                return
             ship_id = int(data["id"])
             if data["watch"]:
                 self.ask(vessel.watch, ship_id, str(data["name"]), str(data["note"]), time.time())
@@ -323,6 +398,7 @@ def main():
         raise SystemExit("The app is already running. Close its other window first.")
     open_db().close()
     threading.Thread(target=update_sanctions, daemon=True).start()
+    threading.Thread(target=update_pipelines, daemon=True).start()
     threading.Thread(target=update_forever, daemon=True).start()
     url = f"http://localhost:{PORT}"
     print(f"Skopos is running at {url}\nClose this window to stop it.")

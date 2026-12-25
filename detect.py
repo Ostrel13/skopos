@@ -15,14 +15,28 @@ A flag is a question, not an accusation. The rule, in full:
 
 Then it drops one level for each strong innocent explanation:
   - it was arriving at or leaving a port
-  - another ship also vanished close by, which suggests the edge of coverage
+  - another ship also vanished close by, which suggests the edge of coverage.
+    Two levels if ships are often lost there: at least OFTEN_SHIPS others, and
+    OFTEN_SHARE of all the ships that sailed within COVER_KM
+  - it came back with a false position that other ships were also given, so GPS
+    interference hit it
   - it is a small or service craft, or its type is unknown
 
 It is always Low if the ship came back having kept its speed. It then almost
-certainly just sailed through a gap in coverage.
+certainly just sailed through a gap in coverage. It is also always Low if it
+vanished in or just before a known dead zone (see coverage.py), or if the last
+position itself was a known false one (see spoof.py).
+
+It rises one level if the ship came back further away than it can sail, going by
+the highest speed we have ever recorded for it.
 
 It rises one level if the ship is on a sanctions list, unless it is Low because
 it may just have been out of range.
+
+Most Low silences say more about the receivers than about the ship. Those are
+"set aside": still saved, listed and open to your verdict, but not counted as
+alerts. Never set aside: sanctioned ships, ships on your watchlist, and
+anything above Low.
 """
 import bisect
 import json
@@ -36,7 +50,12 @@ LOOK_BACK = 48 * 3600     # only consider ships last heard within this many seco
 COVER_KM = 15             # how close another ship must be to show receivers work there
 COVER_SHIPS = 3           # how many other ships are needed to show that
 CLUSTER_KM = 30           # another ship vanishing this close suggests a coverage edge
+OFTEN_SHIPS = 3           # at least this many others lost close by ...
+OFTEN_SHARE = 0.1         # ... and this share of the traffic, means ships are often lost there
 SAME_SPEED = 0.15         # a ship that comes back within this share of its old speed kept going
+NEARBY_KM = 5             # a ship that comes back this close may just have stopped
+TOO_FAST = 1.2            # allow this much over its top recorded speed
+REAL_SPEED = 40           # knots; ignore faster readings when looking for its top speed
 PORT_KM = 60              # mention an oil port if it is this close
 ARRIVAL_KM = 15           # this close, the ship was probably arriving or leaving
 MAX_CHECK_GAP = 120       # longer gaps between checks mean we were not listening
@@ -172,26 +191,64 @@ def kept_speed(s):
     """True if a ship that came back had kept roughly the speed it left with."""
     if not s["back"]:
         return False
+    return abs(average_speed(s) - s["speed"]) <= SAME_SPEED * s["speed"]
+
+
+def average_speed(s):
+    """Knots needed to get from where it vanished to where it came back, in a straight line."""
     km = distance_km(s["lat"], s["lon"], s["back_lat"], s["back_lon"])
-    average = km / 1.852 / ((s["back"] - s["start"]) / 3600)
-    return abs(average - s["speed"]) <= SAME_SPEED * s["speed"]
+    return km / 1.852 / ((s["back"] - s["start"]) / 3600)
 
 
-def priority(kind, facts, neighbours, sanctioned):
+def too_far(s):
+    """True if it came back further away than its top recorded speed allows."""
+    return bool(s["back"]) and average_speed(s) > s["top_speed"] * TOO_FAST + 2
+
+
+CELL = 0.05               # degrees; the grid used to count passing ships
+
+
+def count_traffic(db, now):
+    """Return {grid square: ships that sailed through it}, to compare silences with."""
+    cells = {}
+    for ship_id, row, column in db.execute(
+            "SELECT DISTINCT ship_id, CAST(lat / ? AS INTEGER), CAST(lon / ? AS INTEGER) FROM positions"
+            " WHERE heard > ? AND speed BETWEEN ? AND ?", (CELL, CELL, now - LOOK_BACK, MOVING_SPEED, REAL_SPEED)):
+        cells.setdefault((row, column), set()).add(ship_id)
+    return cells
+
+
+def passing(traffic, ship_id, lat, lon):
+    """How many other ships sailed within COVER_KM."""
+    ships = set()
+    high, wide = COVER_KM / 111.2, COVER_KM / 111.2 / math.cos(math.radians(lat))
+    for row in range(int((lat - high) / CELL), int((lat + high) / CELL) + 1):
+        for column in range(int((lon - wide) / CELL), int((lon + wide) / CELL) + 1):
+            if distance_km(lat, lon, (row + .5) * CELL, (column + .5) * CELL) <= COVER_KM:
+                ships |= traffic.get((row, column), set())
+    return len(ships - {ship_id})
+
+
+def often_lost(lost, passed):
+    return lost >= OFTEN_SHIPS and lost >= OFTEN_SHARE * passed
+
+
+def priority(kind, facts, neighbours, sanctioned, often=False, interference=False):
     here = facts["near"] >= COVER_SHIPS
     ahead = (facts["ahead"] or 0) >= COVER_SHIPS
     if not (here and ahead):
         return "Low"
     level = 2 if kind == "Tanker" else 1
     level -= facts["port_km"] <= ARRIVAL_KM
-    level -= neighbours > 0
+    level -= 2 if often else neighbours > 0
+    level -= interference
     level -= kind == "Other"
     return ("Low", "Medium", "High")[min(max(level, 0) + sanctioned, 2)]
 
 
-def explain(s, kind, facts, listened, neighbours):
+def explain(s, kind, facts, listened, neighbours, heard_again):
     """Return (evidence, innocent explanations) as plain sentences."""
-    end = s["back"] or s["now"]
+    end = heard_again or s["now"]
     evidence = [f"Moving at {s['speed']:.1f} knots when last heard.",
                 f"Silent for {hours(end - s['start'])}, and we were listening for"
                 f" {hours(listened)} of that."]
@@ -222,6 +279,14 @@ def explain(s, kind, facts, listened, neighbours):
         average = km / 1.852 / ((s["back"] - s["start"]) / 3600)
         evidence.append(f"Came back {km:.0f} km away, an average of {average:.1f} knots"
                         " in a straight line.")
+        if km <= NEARBY_KM:
+            innocent.insert(0, "It came back almost where it vanished, so it may have stopped or"
+                               " docked nearby.")
+        if too_far(s):
+            evidence.append(f"That is further than it should be able to sail: the fastest we have"
+                            f" recorded for it is {s['top_speed']:.1f} knots.")
+            innocent.append("One of the two positions may be false, or its top speed may be higher"
+                            " than we have seen.")
         if kept_speed(s):
             innocent.insert(0, "It kept its speed the whole time, so it probably just sailed"
                                " through a gap in coverage.")
@@ -242,35 +307,104 @@ def hours(seconds):
     return f"{minutes // 60}h {minutes % 60:02d}m"
 
 
-def report(db, now, listings):
-    """Return everything the page needs, most important first."""
+def true_return(db, s, spots):
+    """The first position after a silence that isn't a known false one, or None."""
+    import spoof
+    for heard, lat, lon in db.execute(
+            "SELECT heard, lat, lon FROM positions WHERE ship_id = ? AND heard >= ? AND speed <= ?"
+            " ORDER BY heard", (s["id"], s["back"], spoof.MAX_SPEED)):
+        if not spoof.near_any(lat, lon, spots):
+            return heard, lat, lon
+    return None
+
+
+def why_set_aside(s, facts, lost, often, false_start):
+    """The short reason a Low silence tells us nothing about the ship, or None."""
+    if false_start:
+        return "Its last position was false"
+    if kept_speed(s):
+        return "Sailed through a gap at the same speed"
+    if lost:
+        return "Known dead zone"
+    if facts["near"] < COVER_SHIPS or (facts["ahead"] or 0) < COVER_SHIPS:
+        return "Probably out of range"
+    if often:
+        return "Ships are often lost there"
+    return None
+
+
+def report(db, now, listings, squares=None, traffic=None, spots=()):
+    """Return everything the page needs, most important first.
+
+    squares comes from coverage.measure, traffic from count_traffic and spots
+    from spoof.false_spots.
+    """
+    import coverage           # here, because these files use this one too
+    import spoof
+    watched = {i for (i,) in db.execute("SELECT ship_id FROM watchlist")}
     listening = listen_everywhere(db, now - LOOK_BACK)
     rows = db.execute(
-        "SELECT s.ship_id, s.start, s.lat, s.lon, s.speed, s.facts, s.back, s.back_lat,"
+        "SELECT s.ship_id, s.start, s.lat, s.lon, s.speed, s.course, s.facts, s.back, s.back_lat,"
         " s.back_lon, ships.name, ships.kind, ships.imo, ships.region FROM silences s JOIN ships USING (ship_id)"
         " WHERE s.start > ?", (now - LOOK_BACK,)).fetchall()
-    names = ("id", "start", "lat", "lon", "speed", "facts", "back", "back_lat", "back_lon",
+    names = ("id", "start", "lat", "lon", "speed", "course", "facts", "back", "back_lat", "back_lon",
              "name", "kind", "imo", "region")
     flags = []
     for row in rows:
-        neighbours = len({r[0] for r in rows if r[0] != row[0]
-                          and distance_km(row[2], row[3], r[2], r[3]) <= CLUSTER_KM})
+        apart = [(r[0], distance_km(row[2], row[3], r[2], r[3])) for r in rows if r[0] != row[0]
+                 and abs(r[2] - row[2]) * 111 <= CLUSTER_KM]
+        neighbours = len({i for i, km in apart if km <= CLUSTER_KM})
+        close = len({i for i, km in apart if km <= COVER_KM})
         s = dict(zip(names, row), now=now)
+        passed = passing(traffic, s["id"], s["lat"], s["lon"]) if traffic else 0
+        often = bool(passed) and often_lost(close, passed)
+        false_start = spoof.near_any(s["lat"], s["lon"], spots)
+        heard_again = s["back"]
+        false_back = bool(s["back"]) and not false_start and spoof.near_any(s["back_lat"], s["back_lon"], spots)
+        if false_back:        # judge the voyage by where it really came back, if we know
+            s["back"], s["back_lat"], s["back_lon"] = true_return(db, s, spots) or (None, None, None)
         facts = json.loads(s.pop("facts"))
-        listened = listening[s["region"]].seconds(s["start"], s["back"] or now)
-        s["evidence"], s["innocent"] = explain(s, s["kind"], facts, listened, neighbours)
+        s["top_speed"] = max(s["speed"], db.execute(
+            "SELECT MAX(speed) FROM positions WHERE ship_id = ? AND speed <= ?",
+            (s["id"], REAL_SPEED)).fetchone()[0] or 0)
+        listened = listening[s["region"]].seconds(s["start"], heard_again or now)
+        s["evidence"], s["innocent"] = explain(s, s["kind"], facts, listened, neighbours, heard_again)
+        if often:
+            s["innocent"].insert(0, f"Ships are often lost here: {close} of the {max(passed, close)} others that sailed"
+                                    f" within {COVER_KM} km also went silent in the last 48 hours.")
+        if false_back:
+            s["innocent"].insert(0, "GPS interference: the first position it came back with is a false one that"
+                                    " other ships were given too.")
+        if false_start:
+            s["innocent"].insert(0, "GPS interference: its last position is a false one that other ships were"
+                                    " given too, so we don't know where it really was.")
         listing = listings.get(s["imo"])
         if listing:
             s["evidence"].append(sanctions.describe(listing, s["name"]))
-        s["priority"] = priority(s["kind"], facts, neighbours, bool(listing and listing["by"]))
-        if kept_speed(s):
+        s["priority"] = priority(s["kind"], facts, neighbours, bool(listing and listing["by"]),
+                                 often, false_back)
+        lost = coverage.dead_ahead(squares or {}, s["lat"], s["lon"], s["course"])
+        if lost:
+            s["innocent"].insert(0, f"Known dead zone: {lost} ships have already sailed through"
+                                    " here without being heard.")
+        if lost or kept_speed(s) or false_start:
             s["priority"] = "Low"
-        silent_for = hours((s["back"] or now) - s["start"])
+        elif too_far(s):
+            s["priority"] = {"Low": "Medium"}.get(s["priority"], "High")
+        silent_for = hours((heard_again or now) - s["start"])
+        aside = None
+        if s["priority"] == "Low" and s["id"] not in watched and not (listing and listing["by"]):
+            aside = why_set_aside(s, facts, lost, often, false_start)
+        status = "Heard again since." if heard_again else "Still silent."
+        if false_back and not s["back"]:
+            status = "Heard again, but only with a false position."
         flags.append({
-            "type": "silence", "key": f"s{s['id']}-{s['start']}", "lat": s["lat"], "lon": s["lon"],
+            "type": "silence", "key": f"s{s['id']}-{s['start']}", "ids": [s["id"]], "lat": s["lat"], "lon": s["lon"],
             "time": s["start"], "priority": s["priority"], "title": f"{s['name']} ({s['kind']})",
-            "status": "Heard again since." if s["back"] else "Still silent.",
+            "status": status, "aside": aside,
             "label": f"{s['priority']}: {s['name']},"
-                     f" {'was silent' if s['back'] else 'silent'} {silent_for}",
-            "evidence": s["evidence"], "innocent": s["innocent"]})
+                     f" {'was silent' if heard_again else 'silent'} {silent_for}",
+            "evidence": s["evidence"], "innocent": s["innocent"],
+            "reach": {"start": s["start"], "back": s["back"], "speed": s["speed"], "course": s["course"],
+                      "top_speed": s["top_speed"]}})
     return {"flags": flags, "listened": {region: hours(x.totals[-1]) for region, x in listening.items()}}

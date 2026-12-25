@@ -6,7 +6,9 @@
                 first three digits of a radio ID give the country.
 
 Medium for tankers, Low otherwise, and one level higher if the ship is on a
-sanctions list. Ships are legally renamed and reflagged when they are sold, so
+sanctions list. If a radio ID switches back to a name it used before, that is
+one alert about two names on the same ID, however often it switches: two
+transmitters are probably sharing the ID. Ships are legally renamed and reflagged when they are sold, so
 on its own this proves nothing.
 """
 from difflib import SequenceMatcher
@@ -49,6 +51,14 @@ def valid_imo(imo):
     return len(digits) == 7 and sum(int(d) * w for d, w in zip(digits, range(7, 1, -1))) % 10 == int(digits[6])
 
 
+def placeholder(imo):
+    """True for numbers nobody was given, such as 1234567 or 7654321."""
+    digits = str(imo or 0)
+    return len(digits) == 7 and (digits in "0123456789" or digits in "9876543210"
+                                 or digits.rstrip("0") in ("1234", "12345", "123456")
+                                 or len(set(digits)) == 1)
+
+
 def differ(a, b):
     a, b = a.upper().replace(" ", ""), b.upper().replace(" ", "")
     return SequenceMatcher(None, a, b).ratio() < SIMILAR
@@ -65,6 +75,7 @@ def save(db, ships, known, now):
 
 def report(db, now, listings, look_back=LOOK_BACK):
     by_id, by_imo, flags = {}, {}, []
+    used, switching = {}, {}
     where = {i: rest for i, *rest in db.execute("SELECT ship_id, kind, last_heard FROM ships")}
     for ship_id, time, name, imo in db.execute(
             "SELECT ship_id, time, name, imo FROM identities ORDER BY time"):
@@ -72,8 +83,12 @@ def report(db, now, listings, look_back=LOOK_BACK):
         changes = []
         if before and differ(before, name):
             changes.append(("name", f"Changed its broadcast name from {before} to {name}."))
+            earlier = used.setdefault(ship_id, [before])
+            if ship_id in switching or not all(differ(name, old) for old in earlier):
+                switching.setdefault(ship_id, []).append(time)
+            earlier.append(name)
         by_id[ship_id] = name
-        if valid_imo(imo):
+        if valid_imo(imo) and not placeholder(imo):
             old = by_imo.get(imo)
             if old and old != ship_id:
                 text = (f"IMO {imo} moved from radio ID {old} ({flag(old)})"
@@ -89,16 +104,41 @@ def report(db, now, listings, look_back=LOOK_BACK):
         kind = where[ship_id][0]
         listing = listings.get(imo)
         evidence = [text for _, text in changes]
+        if placeholder(imo):
+            evidence.append(f"Its IMO number, {imo}, looks like a placeholder and not a real one.")
         if listing:
             evidence.append(sanctions.describe(listing, name))
         level = (kind == "Tanker") + bool(listing and listing["by"])
         priority = ("Low", "Medium", "High")[level]
         flags.append({
-            "type": "identity", "key": f"i{ship_id}-{time}", "lat": place[0], "lon": place[1],
+            "type": "identity", "key": f"i{ship_id}-{time}", "ids": [ship_id], "lat": place[0], "lon": place[1],
             "time": time, "priority": priority, "title": f"{name} ({kind})",
             "status": "Ring: where it was when we noticed.",
             "label": f"{priority}: {name}, new {' and '.join(what for what, _ in changes)}",
             "evidence": evidence,
             "innocent": ["Ships are legally renamed and reflagged, often when sold.",
                          "A crew member may have corrected or mistyped the details."]})
-    return flags
+    return merge_switching(flags, used, switching)
+
+
+def merge_switching(flags, used, switching):
+    """Turn repeated switches between the same names into one alert per ship."""
+    kept, merged = [], {}
+    for f in flags:
+        ship_id = f["ids"][0]
+        if ship_id not in switching:
+            kept.append(f)
+        elif ship_id in merged:
+            merged[ship_id].update(time=f["time"])      # keep the first key, so it stays one alert
+        else:
+            names = list(dict.fromkeys(used[ship_id]))
+            count = {2: "two", 3: "three"}.get(len(names), str(len(names)))
+            merged[ship_id] = {
+                **f, "title": f"{names[0]} ({f['title'].rsplit('(', 1)[1]}",
+                "label": f"{f['priority']}: {names[0]}, {count} names on the same ID",
+                "evidence": [f"The same radio ID has switched between {' and '.join(names)}"
+                             f" {len(used[ship_id]) - 1} times."] + f["evidence"][1:],
+                "innocent": ["Two transmitters may be sharing one ID, for example on ships that are"
+                             " still being built or fitted out.",
+                             "The equipment may be being tested or set up."]}
+    return kept + list(merged.values())
