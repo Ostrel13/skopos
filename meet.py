@@ -153,7 +153,7 @@ def report(db, now, listings):
             continue
         gap = distance_km(*tracks[0][-1], *tracks[1][-1]) * 1000
         kinds = [names[a][1], names[b][1]]
-        level = kinds.count("Tanker")
+        level, quiet = kinds.count("Tanker"), 0      # quiet: rises that came from silences
         evidence = [f"Side by side for at least {hours(together)}, both nearly stopped.",
                     f"About {gap:.0f} m between their position sensors.",
                     f"They drifted about {moved[0]:.0f} m and {moved[1]:.0f} m, so they are"
@@ -170,7 +170,7 @@ def report(db, now, listings):
                                 f" cargo was {'loaded' if change[1] > change[0] else 'unloaded'}.")
             if any(i == ship and s < last + FORGET and (e or now) > start - FORGET
                    for i, s, e in silent):
-                level += 1
+                quiet += 1
                 evidence.append(f"{names[ship][0]} also went silent around that time.")
         innocent = ["Refuelling, or a legal cargo transfer. Both are routine."]
         if kinds == ["Cargo", "Cargo"]:
@@ -178,14 +178,14 @@ def report(db, now, listings):
         innocent.append("Waiting at anchor unusually close together.")
         lat, lon = tracks[0][-1]
         crowd = others_stopped(db, (a, b), lat, lon, last)
-        if crowd >= BUSY_SHIPS:
-            level = min(level, 3) - 1
+        busy = crowd >= BUSY_SHIPS
+        if busy:
             innocent.insert(0, f"Busy anchorage: {crowd} other ships were also stopped within {BUSY_KM} km.")
         title = f"{names[a][0]} + {names[b][0]}"
-        priority = ("Low", "Medium", "High")[max(0, min(level, 2))]
+        priority, alone = (("Low", "Medium", "High")[max(0, min(min(n, 3) - busy, 2))] for n in (level + quiet, level))
         flags.append({
             "type": "meeting", "key": f"m{a}-{b}-{start}", "ids": [a, b], "lat": lat, "lon": lon,
-            "time": start, "priority": priority, "title": f"{title} ({kinds[0]}, {kinds[1]})",
+            "time": start, "priority": priority, "alone": alone, "busy": busy, "title": f"{title} ({kinds[0]}, {kinds[1]})",
             "status": "They have parted." if ended else "Still together when last seen.",
             "label": f"{priority}: {title}, {hours(together)}",
             "evidence": evidence, "innocent": innocent})

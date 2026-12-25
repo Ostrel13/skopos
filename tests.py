@@ -12,6 +12,7 @@ FOLDER = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ["DB_FILE"] = os.path.join(FOLDER.name, "start.db")
 
 import app
+import combine
 import detect
 import identity
 import meet
@@ -330,6 +331,23 @@ class PipelineTests(RuleTest):
         self.assertEqual([(p["name"], p["schematic"]) for p in found],
                          [("Big Pipe", True), ("an unnamed pipeline (X)", False)])
         self.assertEqual(len(found[0]["lines"][0]), 2)                    # the middle point adds nothing
+
+
+class CombineTests(unittest.TestCase):
+    def critical(self, meeting, silence="Medium"):
+        flags = [{"type": kind, "ids": [1], "time": time, "lat": 0, "lon": 0, "evidence": ["x"], "innocent": ["y"], **rest}
+                 for kind, time, rest in (("silence", 0, {"priority": silence}), ("meeting", 3600, meeting))]
+        return combine.find_critical(flags, {1: ("SHIP", "Tanker")})
+
+    def test_two_separate_signs_are_critical(self):
+        self.assertEqual(len(self.critical({"priority": "High", "alone": "High", "busy": False})), 1)
+
+    def test_one_silence_is_not_counted_twice(self):
+        self.assertEqual(self.critical({"priority": "High", "alone": "Medium", "busy": False}), [])
+        self.assertEqual(len(self.critical({"priority": "High", "alone": "Medium", "busy": False}, "High")), 1)
+
+    def test_a_busy_anchorage_never_leads_to_critical(self):
+        self.assertEqual(self.critical({"priority": "High", "alone": "High", "busy": True}), [])
 
 
 class VesselTests(unittest.TestCase):
